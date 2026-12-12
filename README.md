@@ -122,9 +122,9 @@ useAgentChat({
 });
 ```
 
-Returning `"ignore"` keeps the partial reply and closes any attached reader cleanly. The hook schedules no retry. A named continuation appends to that reply. A fresh attempt replaces it in place when the hook knows its ID, even if a later reply is on screen. On an automatic history replay, ignoring the error still records the stored reply for a retry.
+Returning `"ignore"` keeps the partial reply and closes any attached reader cleanly. The hook schedules no retry. A named continuation appends to that reply. A fresh attempt replaces the partial if it is still the last message. After another question arrives, the hook waits for the new attempt’s terminal frame to confirm the original question through `messageIds`. Without that confirmation, it keeps both replies. On an automatic history replay, ignoring the error still records the stored reply for a retry.
 
-With resume enabled, a socket closing mid-reply is reported only if the probe finds nothing to resume or the connection gives up. If the interrupted request ends in an error, the server’s message takes precedence. Non-terminal errors follow the SDK’s usual path.
+With resume enabled, a socket closing mid-reply is reported only if the probe finds nothing to resume or the connection gives up. If that same request resumes later, its chunks clear the socket error and update the reply. A terminal error can still set `chat.error`, but `onError` fires only once per request. While a newer send is pending, the earlier request’s result leaves the newer send’s status and error alone. Non-terminal errors follow the SDK’s usual path.
 
 ### Transcript lists
 

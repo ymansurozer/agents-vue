@@ -5,6 +5,7 @@ export interface LostRequest {
   streamId: string;
   messageId?: string;
   socketError?: Error;
+  failureReported?: boolean;
 }
 
 /** A dropped reader can resume on the next socket. Hold its failure against that request. */
@@ -37,9 +38,9 @@ export class ResumableChat<Message extends UIMessage> extends Chat<Message> {
     }
   }
 
-  settle(error?: Error) {
+  settle(error?: Error, notify = true) {
     this.replayedError = error;
     super.setStatus(error ? { status: "error", error } : { status: "ready" });
-    if (error) this.reportError?.(error);
+    if (error && notify) this.reportError?.(error);
   }
 }
