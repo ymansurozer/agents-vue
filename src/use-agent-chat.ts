@@ -16,9 +16,8 @@
  * - the initial `get-messages` fetch (React does this through `use()`; here it is an async seed)
  * - `connectionState` and `connectionError`, from the socket's own open/close and its terminal
  *   failures (PartySocket does the backing off; these only observe)
- * - a replacement socket re-reads `get-messages` and merges it, because `AIChatAgent` pushes no
- *   snapshot on connect and a turn that finished while this client was away is otherwise never
- *   seen — unless `resyncOnReconnect` is false, for a server that pushes one itself
+ * - a replacement socket re-reads `get-messages` and merges it unless `resyncOnReconnect` is
+ *   false, for a server that pushes a snapshot itself
  * - `onStateUpdate` forwarded to the `AgentClient`, which is where React's `useAgent` takes it
  * - a turn a reopened socket did not start — one the server re-ran after its stream died — is watched
  *   through the fallback rather than resumed through the SDK, which would start a second message
@@ -31,7 +30,8 @@
  *
  * The cross-tab observer upstream's React hook carries is deliberately left out.
  */
-import { Chat } from "@ai-sdk/vue";
+import type { Chat } from "@ai-sdk/vue";
+import { ResumableChat } from "./resumable-chat";
 import type { StreamChunkData } from "agents/chat";
 import { StreamAccumulator } from "./stream-accumulator";
 import { WebSocketChatTransport, type AgentConnection } from "agents/chat/transport";
@@ -45,7 +45,7 @@ import {
   type Tool,
   type UIMessage,
 } from "ai";
-import { onScopeDispose, ref, watch } from "vue";
+import { computed, onScopeDispose, ref, shallowRef, watch } from "vue";
 
 interface AgentClientTool<Input = unknown, Output = unknown> {
   description?: Tool["description"];
@@ -137,8 +137,7 @@ export interface UseAgentChatOptions<
   mergeMessages?: (onScreen: ChatMessage[], stored: ChatMessage[]) => ChatMessage[];
   /**
    * When true (default), a replacement socket re-reads `get-messages` and merges what it reads into
-   * the transcript on screen through `mergeMessages`, because `AIChatAgent` sends a connecting
-   * client no snapshot, and a turn that finished while this client was away is otherwise never seen.
+   * the transcript on screen through `mergeMessages` to catch up with turns that finished while away.
    *
    * Set it to false against a server that sends its stored transcript to every connection as it
    * opens, as a `cf_agent_chat_messages` frame, where the read would fetch the same transcript a
@@ -180,7 +179,12 @@ export interface UseAgentChatOptions<
   onStateUpdate?: (state: State, source: "server" | "client") => void;
 }
 
-interface ProtocolMessage<ChatMessage extends UIMessage = UIMessage> {
+interface MessageListInfo {
+  connect?: boolean;
+  queuedMessageIds?: string[];
+}
+
+interface ProtocolMessage<ChatMessage extends UIMessage = UIMessage> extends MessageListInfo {
   type: string;
   id?: string;
   body?: string;
@@ -218,6 +222,9 @@ function parseProtocolMessage<ChatMessage extends UIMessage>(parsed: unknown): P
 
   return {
     type: parsed.type,
+    connect: typeof parsed.connect === "boolean" ? parsed.connect : undefined,
+    queuedMessageIds: Array.isArray(parsed.queuedMessageIds) && parsed.queuedMessageIds.every((id) => typeof id === "string")
+      ? parsed.queuedMessageIds : undefined,
     id: typeof parsed.id === "string" ? parsed.id : undefined,
     body: typeof parsed.body === "string" ? parsed.body : undefined,
     done: typeof parsed.done === "boolean" ? parsed.done : undefined,
@@ -287,7 +294,7 @@ function replaceUpdatedMessage<ChatMessage extends UIMessage>(
   return nextMessages;
 }
 
-function getApprovalToolCallId(messages: UIMessage[], approvalId: string): string | null {
+function getApprovalCall(messages: UIMessage[], approvalId: string) {
   for (const message of messages) {
     for (const part of message.parts) {
       if (
@@ -300,7 +307,7 @@ function getApprovalToolCallId(messages: UIMessage[], approvalId: string): strin
       }
 
       if (part.approval.id === approvalId) {
-        return part.toolCallId;
+        return { toolCallId: part.toolCallId, toolName: isToolUIPart(part) ? getToolName(part) : undefined };
       }
     }
   }
@@ -489,6 +496,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 ) {
   const autoContinueAfterToolResult = options.autoContinueAfterToolResult ?? true;
   const activeRequestIds = new Set<string>();
+  const clearedRequestIds = new Set<string>();
+  let pendingRequestId: string | undefined;
   // Resume offers this socket already fallback-ACKed. The server can announce
   // cf_agent_stream_resuming for the same id twice (onConnect + resume-request),
   // and ACKing both replays the chunk buffer twice → duplicated assistant text.
@@ -535,12 +544,29 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   let observedToolContinuationRequestId: string | null = null;
   /** Tool calls already handed to the caller, so a re-render or a re-sync cannot run one twice. */
   const dispatchedToolCallIds = new Set<string>();
+  const approvedHere = new Set<string>();
   /**
    * The transcript the server is known to hold, as ids in order: the history it sent, or what was
    * on screen through the last message it was seen to hold. What `sendOnlyNewMessages` sends after.
    */
   let heldMessageIds = idsOf(options.initialMessages ?? []);
-  /** Each stream's own message id, from its `start` chunk, until the stream's terminal frame. */
+  const buffered = new Set<string>();
+  const lastMessageList = shallowRef<MessageListInfo>();
+  const queued = shallowRef<ChatMessage[]>([]);
+  const messages = computed<ChatMessage[]>(() => {
+    if (!queued.value.length) return chat.messages;
+    const ids = new Set(idsOf(queued.value));
+    return [...chat.messages.filter((message) => !ids.has(message.id)), ...queued.value];
+  });
+
+  function resetList() {
+    buffered.clear();
+    lastMessageList.value = undefined;
+    queued.value = [];
+    heldMessageIds = [];
+  }
+
+  /** Each stream's message id, from its frame or `start` chunk, until the terminal frame. */
   const streamMessageIds = new Map<string, string | null>();
   // Serialize reconnect resume re-probes (#1837, upstream agents 0.17.2). The AI SDK's
   // Chat.makeRequest shares one mutable activeResponse with no concurrency guard, so a
@@ -564,15 +590,15 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   /** Whether a turn this client is only watching is streaming. Gates the dispatch below. */
   const isServerStreaming = ref(false);
 
-  // AgentClient (PartySocket subclass) builds the websocket URL from the caller's
-  // config and exposes a typed RPC stub when AgentT is provided. Compose an
-  // onConnectionError that mirrors terminal failures into our reactive ref while
-  // still forwarding to a caller-supplied handler.
+  // PartySocket inserts its own slashes. A dot keeps a root base path explicit.
+  const { basePath, prefix } = options.client;
   const socket = new AgentClient<AgentT, State>({
     ...options.client,
+    ...(basePath && { basePath: basePath.replace(/^\/+|\/+$/g, "") || "." }),
+    ...(prefix && { prefix: prefix.replace(/^\/+|\/+$/g, "") || "agents" }),
     onConnectionError: (error: AgentConnectionError) => {
       connectionError.value = error;
-      settleSocketError(true);
+      resumableChat.settleSocketError(true);
       options.client.onConnectionError?.(error);
     },
     onStateUpdate: (state: State, source: "server" | "client") => {
@@ -583,11 +609,11 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 
   // One event reaches the observer and every attached transport reader. Only the reader
   // needs a clean end in place of an ignored error, so it can flush its queued chunks.
-  const decisions = new WeakMap<MessageEvent, MessageEvent>();
-  function transportEvent(event: MessageEvent, raw?: unknown): MessageEvent {
-    if (!options.onTerminalError) return event;
+  const decisions = new WeakMap<MessageEvent, MessageEvent | null>();
+  function transportEvent(event: MessageEvent, raw?: unknown): MessageEvent | null {
     const previous = decisions.get(event);
-    if (previous) return previous;
+    if (previous !== undefined) return previous;
+    if (!options.onTerminalError) return event;
     decisions.set(event, event);
     try {
       const frame: unknown = raw ?? JSON.parse(String(event.data));
@@ -622,7 +648,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         return agent.send(data);
       },
       addEventListener(type, listener, init) {
-        const receive = type === "message" ? (event: MessageEvent) => listener(transportEvent(event)) : listener;
+        const receive = (event: MessageEvent) => {
+          const forwarded = type === "message" ? transportEvent(event) : event;
+          if (forwarded) listener(forwarded);
+        };
         listeners.set(listener, receive);
         agent.addEventListener(type, receive, init);
       },
@@ -636,8 +665,11 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     agent: connection(socket),
     activeRequestIds,
     cancelOnClientAbort: options.cancelOnClientAbort ?? false,
+    onRequestBuffered(messageId) {
+      if (messageId) buffered.add(messageId);
+    },
     prepareBody: async () => {
-      settleSocketError(false);
+      resumableChat.settleSocketError(false);
       interruptedMessageId = undefined;
       const rawBody = options.body;
       const extraBody = typeof rawBody === "function" ? await rawBody() : (rawBody ?? {});
@@ -671,32 +703,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
   }
 
-  let heldSocketError: Error | undefined;
-  class ResumableChat extends Chat<ChatMessage> {
-    protected override setStatus(next: { status: ChatStatus; error?: Error }) {
-      // The SDK reports the transport close immediately, before the next socket can
-      // probe. A successful resume must never publish that transient failure.
-      if (next.error && next.error === heldSocketError) {
-        super.setStatus({ status: "submitted" });
-      } else {
-        super.setStatus(next);
-      }
-    }
-
-    settleSocketError(failed: boolean) {
-      if (!heldSocketError) return;
-      const error = heldSocketError;
-      heldSocketError = undefined;
-      super.setStatus(failed ? { status: "error", error } : { status: "ready" });
-      if (failed) options.onError?.(error);
-    }
-  }
-
-  function settleSocketError(failed: boolean) {
-    resumableChat.settleSocketError(failed);
-  }
-
-  const resumableChat = new ResumableChat({
+  const resumableChat = new ResumableChat<ChatMessage>({
     messages: options.initialMessages,
     transport: options.sendOnlyNewMessages
       ? {
@@ -704,14 +711,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           reconnectToStream: (request) => transport.reconnectToStream(request),
         }
       : transport,
-    onError(error) {
-      if (options.resume !== false && !connectionError.value && error.message === "WebSocket closed mid-stream") {
-        heldSocketError = error;
-      } else {
-        options.onError?.(error);
-      }
-    },
-  });
+    onError: options.onError,
+  }, () => options.resume !== false && !connectionError.value && connectionState.value === "reconnecting");
   const chat: Chat<ChatMessage> = resumableChat;
 
   /**
@@ -761,7 +762,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
    * persisting fails. It persists only a reply with a part, yet ends a stop straight after `start`
    * cleanly, so an empty reply is not held. A reply a stall recovery discards still is, which the
    * rebuild makes harmless by keying a rewrite on the first message sent, not on the anchor. A
-   * continuation's `start` carries no id, since it extends a message the server already holds.
+   * continuation can name its message on the envelope instead of its `start` chunk.
    */
   function trackStreamMessage(requestId: string, frame: ProtocolMessage<ChatMessage>) {
     if (frame.done || frame.error) {
@@ -774,7 +775,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         holdThrough(reply.id);
       }
     } else if (!streamMessageIds.has(requestId) && frame.body?.trim()) {
-      streamMessageIds.set(requestId, startMessageIdOf(frame.body));
+      streamMessageIds.set(requestId, frame.messageId ?? startMessageIdOf(frame.body));
     }
   }
 
@@ -797,7 +798,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
 
     for (const part of lastMessage.parts) {
-      if (!isToolUIPart(part) || part.state !== "input-available" || dispatchedToolCallIds.has(part.toolCallId)) {
+      if (!isToolUIPart(part) || dispatchedToolCallIds.has(part.toolCallId)) continue;
+      const approved = part.state === "approval-responded" && part.approval.approved && approvedHere.has(part.toolCallId);
+      if (part.state !== "input-available" && !approved) {
         continue;
       }
 
@@ -869,8 +872,21 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   });
 
   async function stop() {
-    settleSocketError(false);
+    resumableChat.settleSocketError(false);
     try {
+      // Older transports extend the probe on a pending frame but don't track its id.
+      if (pendingRequestId && transport.isAwaitingResume() && !isResumingToolContinuation) {
+        if (transport.activeServerTurnId !== pendingRequestId) {
+          socket.send(JSON.stringify({ type: "cf_agent_chat_request_cancel", id: pendingRequestId }));
+        }
+        transport.cancelPendingResume();
+      }
+      pendingRequestId = undefined;
+      const awaitingContinuation = isResumingToolContinuation && transport.isAwaitingResume();
+      if (pendingToolContinuation || (awaitingContinuation && !("resumeRequestIds" in transport))) {
+        socket.send(JSON.stringify({ type: "cf_agent_chat_request_cancel", continuation: true }));
+        resetToolContinuation();
+      }
       // Explicit stop always cancels the server turn (incl. a broadcast/observed one)
       // before chat.stop() tears the local stream down. The generic abort that
       // chat.stop() triggers then runs local-only (default) and won't double-cancel.
@@ -881,16 +897,23 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
   }
 
-  function clearHistory() {
+  function clearLocalHistory() {
+    for (const id of activeRequestIds) clearedRequestIds.add(id);
+    if (transport.activeServerTurnId) clearedRequestIds.add(transport.activeServerTurnId);
     void stop();
     resetToolContinuation();
     isRecovering.value = false;
     isServerStreaming.value = false;
     observed = null;
     interruptedMessageId = undefined;
+    chat.clearError();
     chat.messages = [];
-    heldMessageIds = [];
+    resetList();
     forgetReconnect();
+  }
+
+  function clearHistory() {
+    clearLocalHistory();
     socket.send(JSON.stringify({ type: "cf_agent_chat_clear" }));
   }
 
@@ -939,24 +962,29 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 
   async function addToolApprovalResponse(...args: Parameters<typeof chat.addToolApprovalResponse>) {
     const [approvalResponse] = args;
-    const toolCallId = getApprovalToolCallId(chat.messages, approvalResponse.id);
+    const call = getApprovalCall(chat.messages, approvalResponse.id);
 
     // Skip the AI SDK update if there's no matching tool call. The SDK assumes
     // the approval part exists and crashes on lookup otherwise; with no part
     // to update, the response also has no semantic meaning.
-    if (!toolCallId) {
+    if (!call) {
       console.warn(`[agents-vue] Could not find tool call for approval "${approvalResponse.id}".`);
       return;
     }
 
-    const continuing = armToolContinuation();
+    const { toolCallId, toolName } = call;
+    const pageRuns = approvalResponse.approved && toolName !== undefined && options.tools !== undefined &&
+      Object.hasOwn(options.tools, toolName);
+    if (pageRuns) approvedHere.add(toolCallId);
+    const continuing = !pageRuns && armToolContinuation();
 
     socket.send(
       JSON.stringify({
         type: "cf_agent_tool_approval",
         toolCallId,
+        approvalId: approvalResponse.id,
         approved: approvalResponse.approved,
-        autoContinue: autoContinueAfterToolResult,
+        autoContinue: autoContinueAfterToolResult && !pageRuns,
       }),
     );
 
@@ -967,12 +995,12 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
   }
 
-  /** Applies one frame of a server stream this client did not start the request for. */
+  /** Draws observed streams and continuations whose stored prefix the SDK would replace. */
   function applyServerStreamFrame(id: string, data: ProtocolMessage<ChatMessage>) {
     // A turn another tab started is this tab's to stop too, since the state shows it Stop
     // for it. `stop()` cancels only a turn the transport is tracking, and nothing else
     // registers one this tab only watches.
-    if (!data.done && !data.error && transport.activeServerTurnId !== id) {
+    if (!data.done && !data.error && !activeRequestIds.has(id) && transport.activeServerTurnId !== id) {
       transport.observeServerTurn(id);
     }
 
@@ -990,10 +1018,18 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     const alreadyApplied = transport.appliedChunks.isAppliedReplay(id, data) && chunkData?.type !== "start";
 
     const ended = data.done || data.error;
+    if (ended) {
+      transport.handleServerTurnCompleted(id);
+      if (observedToolContinuationRequestId === id) resetToolContinuation();
+      if (!observed || observed.streamId === id) isRecovering.value = false;
+    }
+    if (!observed && data.replayComplete && !chunkData && !ended) {
+      ledgerApplied(id, data, alreadyApplied, false);
+      return;
+    }
     if (observed?.streamId !== id && ended && !chunkData) {
       // A replayed end can name an older request while another reply is streaming.
-      transport.handleServerTurnCompleted(id);
-      if (!observed) isServerStreaming.value = false;
+      if (!observed && !transport.activeServerTurnId) isServerStreaming.value = false;
       ledgerApplied(id, data, alreadyApplied, false);
       return;
     }
@@ -1014,8 +1050,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
     const { accumulator } = observed;
     if (chunkData && !alreadyApplied) {
-      accumulator.applyChunk(chunkData);
-      if (data.continuation && data.messageId) accumulator.messageId = data.messageId;
+      accumulator.applyChunk(chunkData.type === "start" && data.continuation && data.messageId
+        ? { ...chunkData, messageId: data.messageId }
+        : chunkData);
     }
     const publish = Boolean(ended || data.replayComplete || (chunkData && !alreadyApplied && !data.replay));
     if (publish) {
@@ -1033,16 +1070,6 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     // here means it was not lost.
     if (!ended && chunkData && chat.status === "error") {
       chat.clearError();
-    }
-
-    if (data.done || data.error) {
-      // A server/observed turn finished: clear the recovery hint and stop tracking it.
-      isRecovering.value = false;
-      transport.handleServerTurnCompleted(id);
-
-      if (observedToolContinuationRequestId === id) {
-        resetToolContinuation();
-      }
     }
   }
 
@@ -1222,20 +1249,36 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 
       switch (data.type) {
         // Full message list sync (sent on connect, and after every appendMessage / turn).
-        case "cf_agent_chat_messages":
+        case "cf_agent_chat_messages": {
+          const { connect, queuedMessageIds, messages: incoming = [] } = data;
+          lastMessageList.value = { connect, queuedMessageIds };
+          const waiting = new Set(queuedMessageIds);
+          queued.value = incoming.filter((message) => waiting.has(message.id));
+          const stored = waiting.size ? incoming.filter((message) => !waiting.has(message.id)) : incoming;
+          const current = waiting.size ? chat.messages.filter((message) => !waiting.has(message.id)) : chat.messages;
+          const preserved = connect ? current.filter((message) => buffered.has(message.id)) : [];
+          buffered.clear();
           if (reconnect) {
-            reconnect.snapshot = data.messages ?? [];
+            if (waiting.size) chat.messages = current;
+            reconnect.snapshot = stored;
             settleReconnect();
             break;
           }
 
-          chat.messages =
-            chat.status === "streaming" || chat.status === "submitted" || isServerStreaming.value
-              ? preserveActiveStreamMessages(chat.messages, data.messages ?? [])
-              : (data.messages ?? []);
-          heldMessageIds = idsOf(data.messages ?? []);
+          const next = chat.status === "streaming" || chat.status === "submitted" || isServerStreaming.value
+            ? preserveActiveStreamMessages(current, stored)
+            : stored;
+          // A queue update can arrive before the streaming reply has been stored.
+          const liveId = observed?.accumulator.messageId ?? (drawingStreamId && streamMessageIds.get(drawingStreamId));
+          const tail = current.at(-1);
+          if (waiting.size && tail && tail.id === liveId && !next.some((message) => message.id === liveId)) {
+            preserved.unshift(tail);
+          }
+          chat.messages = preserved.length ? mergeById(preserved, next) : next;
+          heldMessageIds = idsOf(stored);
           followTranscript();
           break;
+        }
 
         // Single message update (e.g. tool result applied)
         case "cf_agent_message_updated":
@@ -1247,18 +1290,13 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 
         // Clear all messages
         case "cf_agent_chat_clear":
-          forgetReconnect();
-          observed = null;
-          interruptedMessageId = undefined;
-          chat.messages = [];
-          heldMessageIds = [];
-          isRecovering.value = false;
-          isServerStreaming.value = false;
+          clearLocalHistory();
           break;
 
         // Forward resume handshake to transport
         case "cf_agent_stream_resuming": {
-          if (data.id) settleSocketError(false);
+          pendingRequestId = undefined;
+          if (data.id) resumableChat.settleSocketError(false);
           // The answer to the probe this socket sent on opening, naming a turn it did not start, is
           // watched through the fallback below rather than handed to the SDK: `ai` resumes into the
           // last message only when that has a tool call pending, and otherwise starts a second one.
@@ -1307,6 +1345,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         // 0.23 carries the probe id, so a NONE answering an older probe cannot settle this one.
         case "cf_agent_stream_resume_none": {
           const settled = transport.handleStreamResumeNone({ probeId: data.probeId });
+          if (settled) pendingRequestId = undefined;
 
           // The server has no stream left, so a turn this client was observing in place of its own
           // continuation has ended. Without this the continuation would stay armed for the life of
@@ -1324,31 +1363,41 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         }
         // Pre-stream window (0.9.0): keep the in-flight resume probe waiting.
         case "cf_agent_stream_pending":
-          transport.handleStreamPending();
+          if (transport.handleStreamPending()) pendingRequestId = data.id;
           break;
         // Durable chat-recovery progress hint (0.8.0). Cleared on terminal/stream below.
         case "cf_agent_chat_recovering":
           isRecovering.value = Boolean(data.recovering);
           break;
         case "cf_agent_use_chat_response":
-          if (data.id) {
-            if (ignored || !data.error) settleSocketError(false);
-            if (ignored) {
-              interruptedMessageId = streamMessageIds.get(data.id) ??
-                (observed?.streamId === data.id ? observed.accumulator.messageId : undefined) ??
-                (reconnect?.lost?.streamId === data.id ? reconnect.lost.messageId : undefined) ??
-                interruptedMessageId;
+          if (!data.id) return;
+          if (clearedRequestIds.has(data.id)) {
+            if (data.done || data.error) {
+              clearedRequestIds.delete(data.id);
+              activeRequestIds.delete(data.id);
             }
-            trackStreamMessage(data.id, data);
-            if (ignored) {
-              data.body = "";
-              data.error = false;
-            }
-            noteDrawing(data.id, data);
-          }
-
-          if (!data.id || activeRequestIds.has(data.id)) {
             return;
+          }
+          if (ignored || !data.error) resumableChat.settleSocketError(false);
+          if (ignored) {
+            interruptedMessageId = streamMessageIds.get(data.id) ??
+              (observed?.streamId === data.id ? observed.accumulator.messageId : undefined) ??
+              (reconnect?.lost?.streamId === data.id ? reconnect.lost.messageId : undefined) ??
+              interruptedMessageId;
+          }
+          trackStreamMessage(data.id, data);
+          if (ignored) {
+            data.body = "";
+            data.error = false;
+          }
+          noteDrawing(data.id, data);
+
+          if (activeRequestIds.has(data.id)) {
+            // The SDK starts a resumed message from scratch unless a tool is pending.
+            // Draw named continuations with the observer so the stored prefix survives.
+            // The transport still owns cancellation and receives the terminal frame.
+            if (!(data.continuation && data.messageId) && observed?.streamId !== data.id) return;
+            if (!data.done && !data.error) decisions.set(event, null);
           }
 
           if (reconnect) {
@@ -1419,7 +1468,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       resumeInFlight = true;
       const myGeneration = resumeGeneration;
       const probedFor = reconnect;
-      const heldAtStart = heldSocketError;
+      const heldAtStart = resumableChat.heldSocketError;
       void chat
         .resumeStream()
         .catch(() => {})
@@ -1430,8 +1479,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             return;
           }
           resumeInFlight = false;
-          if (heldAtStart && heldSocketError === heldAtStart && connectionState.value === "connected") {
-            settleSocketError(true);
+          pendingRequestId = undefined;
+          if (heldAtStart && resumableChat.heldSocketError === heldAtStart && connectionState.value === "connected") {
+            resumableChat.settleSocketError(true);
           }
 
           // A probe that settled without naming a stream says there is none — for the socket that
@@ -1494,10 +1544,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   }
 
   /**
-   * 0.23 rebase: the initial transcript fetch the React hook does through `use()`. It is also what
-   * a reconnect reads, because nothing pushes a full snapshot on connect — `cf_agent_chat_messages`
-   * is broadcast by `persistMessages` and by nothing else, so a client that was away while a turn
-   * finished is never told, and would sit on its half-written partial until a reload.
+   * The first open reads history unless the caller supplied a seed. A replacement socket can
+   * read it again when the server does not push a snapshot.
    */
   const initialMessagesLoaded = ref(false);
   let initialMessagesSeedStarted = options.initialMessages !== undefined;
@@ -1508,7 +1556,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       const target = new URL(socket.url);
       target.protocol = target.protocol === "wss:" ? "https:" : "http:";
       target.searchParams.delete("_pk");
-      target.pathname += "/get-messages";
+      target.pathname = target.pathname.replace(/\/+$/, "") + "/get-messages";
       const response = await fetch(target.toString(), { credentials: "include" });
       if (!response.ok) {
         console.warn(`[agents-vue] get-messages failed: ${response.status} ${response.statusText}`);
@@ -1559,6 +1607,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     addToolOutput,
     clearHistory,
     chat,
+    /** The transcript for display, including queued messages after any live reply. */
+    messages,
+    /** Optional fields from the latest transcript list. */
+    lastMessageList,
     socket,
     setAgent,
     stop,

@@ -978,9 +978,7 @@ describe("useAgentChat — tool approval continuations", () => {
 
     expect(chat.chat.messages.filter((m) => m.role === "assistant")).toHaveLength(1);
 
-    // Continuation start with a *different* messageId. The composable passes
-    // `currentMessages` to broadcastTransition for continuation chunks, which
-    // should merge into the existing local assistant rather than spawn a new one.
+    // An unnamed continuation adopts the local assistant even if its start chunk names another.
     client.emitMessage({
       type: "cf_agent_use_chat_response",
       id: "req-continuation-start",
@@ -2883,4 +2881,149 @@ describe("useAgentChat — interrupted resume", () => {
     expect(chat.chat.status).toBe(answer === "idle" ? "error" : "ready");
     unmount();
   });
+});
+
+describe("useAgentChat — transcript lists", () => {
+  it("draws queued messages last without resending them or counting them as stored", async () => {
+    const { chat, client, unmount } = mountChat({ sendOnlyNewMessages: true });
+    const first = userMessage("One");
+    const queued = userMessage("Two", "u2");
+    const list = { type: "cf_agent_chat_messages", messages: [first, queued] };
+    client.emitMessage({ ...list, connect: true, queuedMessageIds: ["u2"] });
+    expect(chat.lastMessageList.value).toEqual({ connect: true, queuedMessageIds: ["u2"] });
+    expect(chat.chat.messages).toEqual([first]);
+    expect(chat.messages.value).toEqual([first, queued]);
+    void chat.chat.sendMessage(userMessage("Three", "u3"));
+    await tick();
+    const sent = client.lastSentOfType<{ init: { body: string } }>("cf_agent_use_chat_request")!;
+    expect(JSON.parse(sent.init.body)).toMatchObject({ afterMessageId: "u1", messages: [userMessage("Three", "u3")] });
+    client.emitMessage(list);
+    expect(chat.lastMessageList.value?.connect).toBeUndefined();
+    expect(chat.lastMessageList.value?.queuedMessageIds).toBeUndefined();
+    expect(chat.chat.messages).toEqual(list.messages);
+    expect(chat.messages.value).toEqual(list.messages);
+    unmount();
+  });
+
+  it("preserves a buffered question only across the connect snapshot", async () => {
+    const { chat, client, unmount } = mountChat();
+    vi.spyOn(client, "send").mockImplementation(() => false);
+    const question = userMessage("Hi");
+    void chat.chat.sendMessage(question);
+    await tick();
+    const list = { type: "cf_agent_chat_messages", messages: [] };
+    client.emitMessage({ ...list, connect: true });
+    expect(chat.chat.messages).toEqual([question]);
+    client.emitMessage(list);
+    expect(chat.chat.messages).toEqual([]);
+    unmount();
+  });
+});
+
+describe("useAgentChat — client tool approval", () => {
+  const request: UIMessage = {
+    id: "reply", role: "assistant", parts: [{
+      type: "tool-echo", toolCallId: "call", state: "approval-requested", input: { word: "hello" },
+      approval: { id: "approval" },
+    }],
+  };
+
+  it("runs a declared tool only in the approving tab and continues once at the result", async () => {
+    const execute = vi.fn(() => "hello");
+    const options = { initialMessages: [request], tools: { echo: { execute } } };
+    const owner = mountChat(options);
+    const observer = mountChat(options);
+    await owner.chat.addToolApprovalResponse({ id: "approval", approved: true });
+    const approved: UIMessage = { ...request, parts: [{
+      type: "tool-echo", toolCallId: "call", state: "approval-responded", input: { word: "hello" },
+      approval: { id: "approval", approved: true },
+    }] };
+    for (const { client } of [owner, observer]) {
+      client.emitMessage({ type: "cf_agent_message_updated", message: approved });
+    }
+    await tick();
+    expect(owner.client.lastSentOfType("cf_agent_tool_approval")).toMatchObject({
+      approvalId: "approval", toolCallId: "call", approved: true, autoContinue: false,
+    });
+    expect(execute).toHaveBeenCalledExactlyOnceWith({ word: "hello" });
+    expect(owner.client.sent().filter((frame) => frame.type === "cf_agent_tool_result")).toMatchObject([
+      { toolCallId: "call", output: "hello", autoContinue: true },
+    ]);
+    expect(observer.client.sent()).toEqual([]);
+    owner.unmount();
+    observer.unmount();
+  });
+
+  it("cancels the continuation once before the server assigns its request id", async () => {
+    const { chat, client, unmount } = mountChat({ initialMessages: [request] });
+    await chat.addToolApprovalResponse({ id: "approval", approved: true });
+    await tick();
+    expect(client.lastSentOfType("cf_agent_tool_approval")).toMatchObject({ approvalId: "approval", autoContinue: true });
+    await chat.stop();
+    expect(client.sent().filter((frame) => frame.type === "cf_agent_chat_request_cancel")).toEqual([
+      { type: "cf_agent_chat_request_cancel", continuation: true },
+    ]);
+    unmount();
+  });
+});
+
+it("cancels a pending turn before the first chunk", async () => {
+  const { chat, client, unmount } = mountChat({ initialMessages: [] });
+  client.emit("open", new Event("open"));
+  await tick();
+  client.emitMessage({ type: "cf_agent_stream_pending", id: "waiting" });
+  await chat.stop();
+  expect(client.lastSentOfType("cf_agent_chat_request_cancel")?.id).toBe("waiting");
+  unmount();
+});
+
+it("keeps a cleared reply out of the transcript when more chunks arrive", () => {
+  const { chat, client, unmount } = mountChat();
+  const chunk = (body: object) => client.emitMessage({
+    type: "cf_agent_use_chat_response", id: "stream", body: JSON.stringify(body),
+  });
+  chunk({ type: "start", messageId: "reply" });
+  chat.clearHistory();
+  chunk({ type: "text-start", id: "t" });
+  chunk({ type: "text-delta", id: "t", delta: "late" });
+  client.emitMessage({ type: "cf_agent_use_chat_response", id: "stream", body: "", done: true });
+  expect(chat.chat.messages).toEqual([]);
+  unmount();
+});
+
+it("keeps the stored prefix of a named continuation on the SDK resume reader", async () => {
+  const onTerminalError = vi.fn<NonNullable<UseAgentChatOptions["onTerminalError"]>>(() => "ignore");
+  const { chat, client, unmount } = mountChat({ initialMessages: [assistantMessage("Stored")], onTerminalError });
+  const reader = chat.chat.resumeStream();
+  await tick();
+  client.emitMessage({ type: "cf_agent_stream_resuming", id: "reader" });
+  const frame = { type: "cf_agent_use_chat_response", id: "reader", continuation: true, replay: true };
+  for (const chunk of [
+    { type: "start" },
+    { type: "text-start", id: "t" },
+    { type: "text-delta", id: "t", delta: " partial" },
+  ]) client.emitMessage({ ...frame, messageId: "a1", body: JSON.stringify(chunk) });
+  client.emitMessage({ ...frame, body: "Interrupted", done: true, error: true });
+  await reader;
+  expect(onTerminalError).toHaveBeenCalledExactlyOnceWith({ requestId: "reader", body: "Interrupted" });
+  expect(chat.chat.status).toBe("ready");
+  expect(chat.chat.messages.map((m) => m.id)).toEqual(["a1"]);
+  expect(chat.chat.messages[0]?.parts.map((p) => p.type === "text" && p.text)).toEqual(["Stored", " partial"]);
+  unmount();
+});
+
+it("keeps the live reply ahead of the queue until the next turn starts", () => {
+  const { chat, client, unmount } = mountChat({ initialMessages: [userMessage("One")] });
+  for (const chunk of [
+    { type: "start", messageId: "reply" },
+    { type: "text-start", id: "text" },
+    { type: "text-delta", id: "text", delta: "Hello" },
+  ]) client.emitMessage({ type: "cf_agent_use_chat_response", id: "turn", body: JSON.stringify(chunk) });
+  client.emitMessage({
+    type: "cf_agent_chat_messages", messages: [userMessage("One"), userMessage("Two", "u2")],
+    queuedMessageIds: ["u2"],
+  });
+  expect(chat.messages.value.map((m) => m.id)).toEqual(["u1", "reply", "u2"]);
+  expect(chat.chat.messages.map((m) => m.id)).toEqual(["u1", "reply"]);
+  unmount();
 });
