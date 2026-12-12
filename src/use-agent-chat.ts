@@ -537,6 +537,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     lost: LostRequest | null;
     offered: string | null | undefined;
     snapshot: ChatMessage[] | null | undefined;
+    readActivity?: ReadonlySet<string>;
     frames: ProtocolMessage<ChatMessage>[];
     released: boolean;
   }
@@ -599,9 +600,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   const connectionState = ref<"connected" | "reconnecting">("connected");
   /** Whether this socket is a replacement that owes the transcript a read from storage. */
   let resyncPending = false;
-  // A socket list supersedes an outstanding history read. Individual updates
-  // supersede only their own rows in that read.
-  let historyUpdates: Map<string, ChatMessage> | undefined;
+  // A read can be newer or older than a concurrent socket update. Give the
+  // merge policy the original rows. Only untouched replies can seed a retry.
+  let historyActivity: Set<string> | undefined;
   /** Whether a turn this client is only watching is streaming. Gates the dispatch below. */
   const isServerStreaming = ref(false);
 
@@ -763,10 +764,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     settleLost(lost, lost.socketError);
   }
 
-  function rememberStoredReplies(stored: ChatMessage[]) {
+  function rememberStoredReplies(stored: ChatMessage[], changed?: ReadonlySet<string>) {
     recoverySnapshots.clear();
     for (const lost of lostRequests.values()) {
-      if (!lost.messageId) continue;
+      if (!lost.messageId || changed?.has(lost.messageId)) continue;
       const reply = stored.find(message => message.id === lost.messageId && message.role === "assistant");
       if (reply) recoverySnapshots.set(reply.id, { lost, reply });
     }
@@ -988,7 +989,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     drawingStreamId = null;
     streamMessageIds.clear();
     recoverySnapshots.clear();
-    historyUpdates = undefined;
+    historyActivity = undefined;
     resetToolContinuation();
     isRecovering.value = false;
     isServerStreaming.value = false;
@@ -1223,7 +1224,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 
   function invalidateSnapshot(id: string) {
     const messageId = lostRequests.get(id)?.messageId;
-    if (messageId && recoverySnapshots.get(messageId)?.lost.streamId === id) {
+    if (!messageId) return;
+    historyActivity?.add(messageId);
+    if (recoverySnapshots.get(messageId)?.lost.streamId === id) {
       recoverySnapshots.delete(messageId);
     }
   }
@@ -1293,7 +1296,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
 
     if (snapshot) {
-      rememberStoredReplies(snapshot);
+      rememberStoredReplies(snapshot, pending.readActivity);
       chat.messages = reconciledTranscript(chat.messages, snapshot, lost, lostStreamGone);
       heldMessageIds = idsOf(snapshot);
       followTranscript();
@@ -1369,7 +1372,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       switch (data.type) {
         // Full message list sync (sent on connect, and after every appendMessage / turn).
         case "cf_agent_chat_messages": {
-          historyUpdates = undefined;
+          historyActivity = undefined;
           const { connect, queuedMessageIds, messages: incoming = [] } = data;
           lastMessageList.value = { connect, queuedMessageIds };
           const waiting = new Set(queuedMessageIds);
@@ -1381,6 +1384,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           if (reconnect) {
             if (waiting.size) chat.messages = current;
             reconnect.snapshot = stored;
+            reconnect.readActivity = undefined;
             settleReconnect();
             break;
           }
@@ -1404,7 +1408,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         // Single message update (e.g. tool result applied)
         case "cf_agent_message_updated":
           if (data.message) {
-            historyUpdates?.set(data.message.id, data.message);
+            historyActivity?.add(data.message.id);
             if (reconnect?.snapshot) reconnect.snapshot = replaceUpdatedMessage(reconnect.snapshot, data.message);
             recoverySnapshots.delete(data.message.id);
             chat.messages = replaceUpdatedMessage(chat.messages, data.message);
@@ -1666,7 +1670,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     unpublishedReplaySeqs.clear();
     isRecovering.value = false;
     connectionState.value = "reconnecting";
-    historyUpdates = undefined;
+    historyActivity = undefined;
     resyncPending = options.resyncOnReconnect !== false;
     // PartySocket dispatches CloseEvent here; widen narrowly for the callback.
     if (options.onClose && event instanceof CloseEvent) {
@@ -1745,21 +1749,21 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 
   /** What a reconnect reads, merged rather than taken wholesale. See the `mergeMessages` option. */
   async function resyncMessages() {
-    const updates = new Map<string, ChatMessage>();
-    historyUpdates = updates;
-    const history = await fetchStoredMessages();
-    if (historyUpdates !== updates) return;
-    historyUpdates = undefined;
-    const stored = updates.size ? history?.map(message => updates.get(message.id) ?? message) : history;
+    const activity = new Set<string>();
+    historyActivity = activity;
+    const stored = await fetchStoredMessages();
+    if (historyActivity !== activity) return;
+    historyActivity = undefined;
 
     if (reconnect) {
       reconnect.snapshot = stored ?? reconnect.snapshot ?? null;
+      reconnect.readActivity = activity;
       settleReconnect();
       return;
     }
 
     if (stored) {
-      rememberStoredReplies(stored);
+      rememberStoredReplies(stored, activity);
       chat.messages = (options.mergeMessages ?? mergeById)(chat.messages, stored);
       heldMessageIds = idsOf(stored);
     }
