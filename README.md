@@ -124,6 +124,8 @@ useAgentChat({
 
 Returning `"ignore"` keeps the partial reply and closes any attached reader cleanly. The hook schedules no retry. A named continuation normally appends to that reply. A fresh attempt replaces the partial if it is still the last message. After another question arrives, the hook waits for the new attempt’s terminal frame to confirm the original question through `messageIds`. Without that confirmation, it keeps both replies. On an automatic history replay, ignoring the error still records the stored reply for a retry.
 
+If your server retries an interrupted turn under a new request ID, send the stored transcript before the first chunk so the hook can continue the named reply from that copy.
+
 With resume enabled, a socket closing mid-reply is reported only if the probe finds nothing to resume or the connection gives up. If that same request resumes later, its chunks clear the socket error and update the reply. A terminal error can still set `chat.error`, but `onError` fires only once per request. While a newer send is pending, the earlier request’s result leaves the newer send’s status and error alone. Non-terminal errors follow the SDK’s usual path.
 
 ### Transcript lists
@@ -178,7 +180,7 @@ useAgentChat({
 
 ### `resyncOnReconnect` — a server that pushes its own snapshot
 
-While the same request resumes, the hook keeps text the tab has already rendered, even if a server snapshot is shorter. If a different request starts a named continuation of the interrupted reply before its end arrives or after an ignored error, the hook uses the latest server copy of that reply as the prefix when available. A normal end discards that backup, so a later continuation appends to the completed reply.
+While the same request resumes, the hook keeps text the tab has already rendered, even if a server snapshot is shorter. If a different request starts a named continuation of the interrupted reply before its end arrives or after an ignored error, the hook uses the latest server copy of that reply as the prefix when available. Once the original stream draws another live chunk, the hook appends to the visible reply until a newer snapshot arrives. Replayed chunks leave the snapshot valid. A normal end discards that backup, so a later continuation appends to the completed reply.
 
 If the server pushes its transcript on every open, set `resyncOnReconnect: false` to skip the second read. A replacement socket holds incoming snapshots for up to three seconds while it learns what became of the interrupted stream, then merges the latest through `mergeMessages`. Pass `initialMessages` to skip the first open's history read too.
 
