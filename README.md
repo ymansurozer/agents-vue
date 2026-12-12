@@ -99,7 +99,7 @@ Returns:
 | `onOpen` | `(event: Event) => void` | — | WebSocket open. |
 | `onClose` | `(event: CloseEvent) => void` | — | WebSocket close. |
 | `onSocketError` | `(event: Event) => void` | — | Connection-level error. |
-| `onTerminalError` | `({ requestId, body }) => "fail" \| "ignore"` | `"fail"` | Decide how to handle each live or replayed terminal error. |
+| `onTerminalError` | `({ requestId, body }) => "fail" \| "ignore"` | `"fail"` | Decide once per request whether to suppress a terminal error. |
 | `onError` | `(error: Error) => void` | — | Chat-turn error from the SDK or a replayed terminal frame. |
 | `onStateUpdate` | `(state: State, source: "server" \| "client") => void` | — | The agent's state, on connect and on every change the server broadcasts. |
 | `onFrame` | `(frame: unknown) => boolean \| void` | — | Every socket frame, parsed, **before** the chat protocol reads it. Return `true` to consume it. |
@@ -109,7 +109,9 @@ Returns:
 
 ### Terminal errors
 
-Use `onTerminalError` when your application takes responsibility for retrying an interrupted turn. The hook calls it once per `cf_agent_use_chat_response` frame with both `done: true` and `error: true`, including replays. Returning `"fail"` or throwing sets `chat.status` to `"error"` and reports the frame body through `chat.error` and `onError`, including when the socket observer receives the end without an SDK reader. Without the option, SDK requests and their interrupted resumes report failures as usual. Observing another tab’s error alone leaves the chat status unchanged. Errors before the terminal frame follow the SDK's usual path.
+Use `onTerminalError` when your application retries interrupted turns. The hook asks once per request ID per tab, on the first frame with both `done: true` and `error: true`. A replay of that end does not ask or report the same failure again. Returning `"fail"`, throwing, and leaving the option unset all keep normal handling. An SDK request, an explicit `chat.resumeStream()`, or a request this tab lost mid-stream reports its terminal error through `chat.error` and `onError`. Simply observing another tab’s failure leaves this chat’s status unchanged.
+
+On a fresh load or reconnect with no interrupted request, Vue observes an automatic replay without failing the chat, while Cloudflare’s React hook can surface that historical error through its mount reader.
 
 ```ts
 const retrying = new Set<string>();
@@ -120,7 +122,9 @@ useAgentChat({
 });
 ```
 
-Ignoring the frame closes its reader without failing the chat. The partial reply stays visible. A continuation can name its target with `messageId`, and a fresh attempt can replace the interrupted tail. The callback itself schedules no retry. With resume enabled, a socket closing mid-reply is reported through `onError` only if the probe finds nothing to resume or the connection gives up. If the server replays a terminal failure for the interrupted request, its body takes precedence over the socket error.
+Returning `"ignore"` keeps the partial reply and closes any attached reader cleanly. The hook schedules no retry. A named continuation appends to that reply. A fresh attempt replaces it in place when the hook knows its ID, even if a later reply is on screen. On an automatic history replay, ignoring the error still records the stored reply for a retry.
+
+With resume enabled, a socket closing mid-reply is reported only if the probe finds nothing to resume or the connection gives up. If the interrupted request ends in an error, the server’s message takes precedence. Non-terminal errors follow the SDK’s usual path.
 
 ### Transcript lists
 
