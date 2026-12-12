@@ -32,9 +32,9 @@
  * The cross-tab observer upstream's React hook carries is deliberately left out.
  */
 import { Chat } from "@ai-sdk/vue";
-import { broadcastTransition, StreamAccumulator } from "agents/chat";
-import type { BroadcastStreamState, StreamChunkData } from "agents/chat";
-import { WebSocketChatTransport } from "agents/chat/transport";
+import type { StreamChunkData } from "agents/chat";
+import { StreamAccumulator } from "./stream-accumulator";
+import { WebSocketChatTransport, type AgentConnection } from "agents/chat/transport";
 import { AgentClient, type AgentClientOptions, type AgentConnectionError } from "agents/client";
 import {
   getToolName,
@@ -108,6 +108,8 @@ export interface UseAgentChatOptions<
   onSocketError?: (event: Event) => void;
   /** Called for chat-turn errors (AI SDK). */
   onError?: (error: Error) => void;
+  /** Ignore a request's terminal error when the app recovers the turn itself. Defaults to "fail". */
+  onTerminalError?: (error: { requestId: string; body: string }) => "fail" | "ignore";
   /**
    * Called with every socket frame, parsed, **before** the chat protocol reads it. Return `true`
    * to consume the frame, which stops the protocol handling below from seeing it at all.
@@ -187,6 +189,7 @@ interface ProtocolMessage<ChatMessage extends UIMessage = UIMessage> {
   replay?: boolean;
   replayComplete?: boolean;
   continuation?: boolean;
+  messageId?: string;
   recovering?: boolean;
   /** 0.23: which resume probe a STREAM_RESUME_NONE answers. */
   probeId?: string;
@@ -222,6 +225,7 @@ function parseProtocolMessage<ChatMessage extends UIMessage>(parsed: unknown): P
     replay: typeof parsed.replay === "boolean" ? parsed.replay : undefined,
     replayComplete: typeof parsed.replayComplete === "boolean" ? parsed.replayComplete : undefined,
     continuation: typeof parsed.continuation === "boolean" ? parsed.continuation : undefined,
+    messageId: typeof parsed.messageId === "string" ? parsed.messageId : undefined,
     recovering: typeof parsed.recovering === "boolean" ? parsed.recovering : undefined,
     probeId: typeof parsed.probeId === "string" ? parsed.probeId : undefined,
     seq: typeof parsed.seq === "number" ? parsed.seq : undefined,
@@ -450,6 +454,10 @@ function mergeById<ChatMessage extends UIMessage>(onScreen: ChatMessage[], store
   return [...stored, ...onScreen.filter((message) => !storedIds.has(message.id))];
 }
 
+function textOf(parts: UIMessage["parts"]): string {
+  return parts.map((part) => part.type === "text" ? part.text : "").join("");
+}
+
 function idsOf(messages: UIMessage[]): string[] {
   return messages.map((message) => message.id);
 }
@@ -486,17 +494,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   // and ACKing both replays the chunk buffer twice → duplicated assistant text.
   // ACK each at most once per socket; reset on close/dispose. Matches upstream 0.8.5.
   const fallbackAckedResumeRequestIds = new Set<string>();
-  let streamState: BroadcastStreamState = { status: "idle" };
-  /**
-   * A stream this socket ACKed through the resume fallback and has had no frame of yet. Upstream's
-   * fallback builds its accumulator before knowing whether the stream continues the last assistant,
-   * and only a replayed `start` rebuilds it. A stream offered before any chunk was stored replays
-   * none, only the control frame ending the replay, so without this its continuation — whose `start`
-   * carries no message id — lands as a second assistant beside the one it continues.
-   */
-  let unreadFallbackStreamId: string | null = null;
+  let observed: { streamId: string; accumulator: StreamAccumulator } | null = null;
   /** The stream whose chunks this client received last, until its terminal frame. */
   let drawingStreamId: string | null = null;
+  let interruptedMessageId: string | undefined;
   /**
    * What a dropped socket leaves to settle, from its close until the replacement knows how the stream
    * it lost relates to what the server runs now. Until then the screen is held: transcripts and the
@@ -522,7 +523,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   } | null = null;
   let reconnectDeadline: ReturnType<typeof setTimeout> | null = null;
   /**
-   * The highest replayed chunk of each stream not yet in the transcript: `broadcastTransition` holds a
+   * The highest replayed chunk of each stream not yet in the transcript: the observer holds a
    * replay's chunks until `replayComplete`, and a chunk counts as applied only once it is on screen.
    */
   const unpublishedReplaySeqs = new Map<string, number>();
@@ -571,6 +572,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     ...options.client,
     onConnectionError: (error: AgentConnectionError) => {
       connectionError.value = error;
+      settleSocketError(true);
       options.client.onConnectionError?.(error);
     },
     onStateUpdate: (state: State, source: "server" | "client") => {
@@ -579,11 +581,64 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     },
   });
 
+  // One event reaches the observer and every attached transport reader. Only the reader
+  // needs a clean end in place of an ignored error, so it can flush its queued chunks.
+  const decisions = new WeakMap<MessageEvent, MessageEvent>();
+  function transportEvent(event: MessageEvent, raw?: unknown): MessageEvent {
+    if (!options.onTerminalError) return event;
+    const previous = decisions.get(event);
+    if (previous) return previous;
+    decisions.set(event, event);
+    try {
+      const frame: unknown = raw ?? JSON.parse(String(event.data));
+      if (
+        isRecord(frame) && frame.type === "cf_agent_use_chat_response" && frame.done === true &&
+        frame.error === true && typeof frame.id === "string" &&
+        options.onTerminalError({ requestId: frame.id, body: typeof frame.body === "string" ? frame.body : "" }) === "ignore"
+      ) {
+        const end = new MessageEvent("message", {
+          data: JSON.stringify({ type: frame.type, id: frame.id, body: "", done: true }),
+        });
+        decisions.set(event, end);
+        return end;
+      }
+    } catch {
+      // A throwing policy leaves the original failure intact.
+    }
+    return event;
+  }
+
+  function connection(agent: AgentConnection): AgentConnection {
+    const listeners = new WeakMap<(event: MessageEvent) => void, (event: MessageEvent) => void>();
+    return {
+      send(data) {
+        const id = transport.activeServerTurnId;
+        if (id && data.includes("cf_agent_stream_resume_request")) {
+          const frame: unknown = JSON.parse(data);
+          if (isRecord(frame) && frame.type === "cf_agent_stream_resume_request" && !frame.requestIds) {
+            return agent.send(JSON.stringify({ ...frame, requestIds: [id] }));
+          }
+        }
+        return agent.send(data);
+      },
+      addEventListener(type, listener, init) {
+        const receive = type === "message" ? (event: MessageEvent) => listener(transportEvent(event)) : listener;
+        listeners.set(listener, receive);
+        agent.addEventListener(type, receive, init);
+      },
+      removeEventListener(type, listener) {
+        agent.removeEventListener(type, listeners.get(listener) ?? listener);
+      },
+    };
+  }
+
   const transport = new WebSocketChatTransport<ChatMessage>({
-    agent: socket,
+    agent: connection(socket),
     activeRequestIds,
     cancelOnClientAbort: options.cancelOnClientAbort ?? false,
     prepareBody: async () => {
+      settleSocketError(false);
+      interruptedMessageId = undefined;
       const rawBody = options.body;
       const extraBody = typeof rawBody === "function" ? await rawBody() : (rawBody ?? {});
       const clientTools = getClientToolSchemas(options.tools);
@@ -616,7 +671,32 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
   }
 
-  const chat = new Chat<ChatMessage>({
+  let heldSocketError: Error | undefined;
+  class ResumableChat extends Chat<ChatMessage> {
+    protected override setStatus(next: { status: ChatStatus; error?: Error }) {
+      // The SDK reports the transport close immediately, before the next socket can
+      // probe. A successful resume must never publish that transient failure.
+      if (next.error && next.error === heldSocketError) {
+        super.setStatus({ status: "submitted" });
+      } else {
+        super.setStatus(next);
+      }
+    }
+
+    settleSocketError(failed: boolean) {
+      if (!heldSocketError) return;
+      const error = heldSocketError;
+      heldSocketError = undefined;
+      super.setStatus(failed ? { status: "error", error } : { status: "ready" });
+      if (failed) options.onError?.(error);
+    }
+  }
+
+  function settleSocketError(failed: boolean) {
+    resumableChat.settleSocketError(failed);
+  }
+
+  const resumableChat = new ResumableChat({
     messages: options.initialMessages,
     transport: options.sendOnlyNewMessages
       ? {
@@ -624,8 +704,15 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           reconnectToStream: (request) => transport.reconnectToStream(request),
         }
       : transport,
-    onError: options.onError,
+    onError(error) {
+      if (options.resume !== false && !connectionError.value && error.message === "WebSocket closed mid-stream") {
+        heldSocketError = error;
+      } else {
+        options.onError?.(error);
+      }
+    },
   });
+  const chat: Chat<ChatMessage> = resumableChat;
 
   /**
    * The request `sendOnlyNewMessages` sends: the messages after those the server holds — from the
@@ -782,6 +869,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   });
 
   async function stop() {
+    settleSocketError(false);
     try {
       // Explicit stop always cancels the server turn (incl. a broadcast/observed one)
       // before chat.stop() tears the local stream down. The generic abort that
@@ -798,7 +886,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     resetToolContinuation();
     isRecovering.value = false;
     isServerStreaming.value = false;
-    streamState = broadcastTransition(streamState, { type: "clear" }).state;
+    observed = null;
+    interruptedMessageId = undefined;
     chat.messages = [];
     heldMessageIds = [];
     forgetReconnect();
@@ -887,46 +976,62 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       transport.observeServerTurn(id);
     }
 
-    if (unreadFallbackStreamId === id) {
-      unreadFallbackStreamId = null;
-
-      if (data.continuation && streamState.status === "observing" && streamState.streamId === id) {
-        streamState = { status: "idle" };
+    const chunkData: StreamChunkData | undefined = !data.error && data.body?.trim() ? JSON.parse(data.body) : undefined;
+    if (chunkData?.type === "start" && interruptedMessageId) {
+      // A fresh attempt replaces the interrupted tail. A continuation extends it.
+      if (!data.continuation && chat.messages.at(-1)?.id === interruptedMessageId) {
+        chat.messages = chat.messages.slice(0, -1);
       }
+      interruptedMessageId = undefined;
     }
-
-    const chunkData: StreamChunkData | undefined = data.body?.trim() ? JSON.parse(data.body) : undefined;
     // A replay repeats a continuation from its first chunk, including those this client
     // applied before its socket dropped. Its `start` still rebuilds the accumulator, which
     // takes in what is on screen; the rest are already there.
     const alreadyApplied = transport.appliedChunks.isAppliedReplay(id, data) && chunkData?.type !== "start";
 
-    const result = broadcastTransition(streamState, {
-      type: "response",
-      streamId: id,
-      messageId: createMessageId(),
-      chunkData: alreadyApplied ? undefined : chunkData,
-      done: data.done,
-      error: data.error,
-      replay: data.replay,
-      replayComplete: data.replayComplete,
-      continuation: data.continuation,
-      currentMessages: data.continuation ? chat.messages : undefined,
-    });
-
-    streamState = result.state;
-    isServerStreaming.value = result.isStreaming;
-    if (result.messagesUpdate) {
-      // broadcastTransition typed messagesUpdate over base UIMessage; we trust
-      // wire-tagged ChatMessage fields survive since transitions only touch base parts.
-      chat.messages = result.messagesUpdate(chat.messages) as ChatMessage[];
+    const ended = data.done || data.error;
+    if (observed?.streamId !== id && ended && !chunkData) {
+      // A replayed end can name an older request while another reply is streaming.
+      transport.handleServerTurnCompleted(id);
+      if (!observed) isServerStreaming.value = false;
+      ledgerApplied(id, data, alreadyApplied, false);
+      return;
     }
-
-    ledgerApplied(id, data, alreadyApplied, result.messagesUpdate !== undefined);
+    if (observed?.streamId !== id || (data.replay && chunkData?.type === "start")) {
+      const named = data.continuation ? data.messageId : undefined;
+      const seed = named ? chat.messages.find((message) => message.id === named) : undefined;
+      observed = {
+        streamId: id,
+        accumulator: new StreamAccumulator({
+          messageId: named ?? createMessageId(),
+          // An unnamed continuation adopts the last assistant at merge time. A named one
+          // can be absent, in which case it must never adopt an unrelated reply.
+          continuation: data.continuation && !named,
+          existingParts: seed?.parts,
+          existingMetadata: isRecord(seed?.metadata) ? seed.metadata : undefined,
+        }),
+      };
+    }
+    const { accumulator } = observed;
+    if (chunkData && !alreadyApplied) {
+      accumulator.applyChunk(chunkData);
+      if (data.continuation && data.messageId) accumulator.messageId = data.messageId;
+    }
+    const publish = Boolean(ended || data.replayComplete || (chunkData && !alreadyApplied && !data.replay));
+    if (publish) {
+      const existing = chat.messages.find((message) => message.id === accumulator.messageId);
+      // A snapshot can have advanced past the accumulator while a replay was in flight.
+      if (data.replayComplete || !existing || textOf(accumulator.parts).startsWith(textOf(existing.parts))) {
+        chat.messages = accumulator.mergeInto(chat.messages) as ChatMessage[];
+      }
+    }
+    if (ended) observed = null;
+    isServerStreaming.value = !ended;
+    ledgerApplied(id, data, alreadyApplied, publish);
 
     // A send whose socket closed under it ended in an error; the turn being live again
     // here means it was not lost.
-    if (result.isStreaming && chunkData && chat.status === "error") {
+    if (!ended && chunkData && chat.status === "error") {
       chat.clearError();
     }
 
@@ -994,8 +1099,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
    * otherwise write its own parts back over it.
    */
   function followTranscript() {
-    const state = streamState;
-    if (state.status !== "observing") {
+    const state = observed;
+    if (!state) {
       return;
     }
 
@@ -1004,7 +1109,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       return;
     }
 
-    streamState = {
+    observed = {
       ...state,
       accumulator: new StreamAccumulator({
         messageId: shown.id,
@@ -1104,7 +1209,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     try {
       const raw: unknown = JSON.parse(String(event.data));
 
-      if (options.onFrame?.(raw) === true) {
+      const consumed = options.onFrame?.(raw);
+      const ignored = transportEvent(event, raw) !== event;
+      if (consumed === true) {
         return;
       }
 
@@ -1123,7 +1230,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           }
 
           chat.messages =
-            chat.status === "streaming" || chat.status === "submitted" || streamState.status !== "idle"
+            chat.status === "streaming" || chat.status === "submitted" || isServerStreaming.value
               ? preserveActiveStreamMessages(chat.messages, data.messages ?? [])
               : (data.messages ?? []);
           heldMessageIds = idsOf(data.messages ?? []);
@@ -1141,7 +1248,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         // Clear all messages
         case "cf_agent_chat_clear":
           forgetReconnect();
-          streamState = broadcastTransition(streamState, { type: "clear" }).state;
+          observed = null;
+          interruptedMessageId = undefined;
           chat.messages = [];
           heldMessageIds = [];
           isRecovering.value = false;
@@ -1150,6 +1258,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 
         // Forward resume handshake to transport
         case "cf_agent_stream_resuming": {
+          if (data.id) settleSocketError(false);
           // The answer to the probe this socket sent on opening, naming a turn it did not start, is
           // watched through the fallback below rather than handed to the SDK: `ai` resumes into the
           // last message only when that has a tool call pending, and otherwise starts a second one.
@@ -1178,14 +1287,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
               }
             }
 
-            const resumed = broadcastTransition(streamState, {
-              type: "resume-fallback",
-              streamId: data.id,
-              messageId: createMessageId(),
-            });
-            streamState = resumed.state;
-            unreadFallbackStreamId = data.id;
-            isServerStreaming.value = resumed.isStreaming;
+            observed = null;
+            isServerStreaming.value = true;
             // ACK this offer at most once per socket (else a duplicate offer replays the
             // chunk buffer twice). Track the observed turn so an explicit stop() can cancel
             // it, and clear the recovery hint now that a recovered turn is streaming live.
@@ -1229,7 +1332,18 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           break;
         case "cf_agent_use_chat_response":
           if (data.id) {
+            if (ignored || !data.error) settleSocketError(false);
+            if (ignored) {
+              interruptedMessageId = streamMessageIds.get(data.id) ??
+                (observed?.streamId === data.id ? observed.accumulator.messageId : undefined) ??
+                (reconnect?.lost?.streamId === data.id ? reconnect.lost.messageId : undefined) ??
+                interruptedMessageId;
+            }
             trackStreamMessage(data.id, data);
+            if (ignored) {
+              data.body = "";
+              data.error = false;
+            }
             noteDrawing(data.id, data);
           }
 
@@ -1305,6 +1419,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       resumeInFlight = true;
       const myGeneration = resumeGeneration;
       const probedFor = reconnect;
+      const heldAtStart = heldSocketError;
       void chat
         .resumeStream()
         .catch(() => {})
@@ -1315,6 +1430,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             return;
           }
           resumeInFlight = false;
+          if (heldAtStart && heldSocketError === heldAtStart && connectionState.value === "connected") {
+            settleSocketError(true);
+          }
 
           // A probe that settled without naming a stream says there is none — for the socket that
           // sent it: one that timed out after its socket closed says nothing of the replacement's.
@@ -1372,7 +1490,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
    * leaking a resolver into the new one.
    */
   function setAgent(next: AgentClient<AgentT, State>) {
-    transport.setAgent(next);
+    transport.setAgent(connection(next));
   }
 
   /**
