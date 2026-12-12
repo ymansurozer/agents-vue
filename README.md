@@ -6,9 +6,7 @@ Vue 3 composable for [Cloudflare Agents](https://github.com/cloudflare/agents) �
 
 ## Status
 
-Covers the surface needed for a working chat UI — streaming responses, client-side tools, tool approvals, stream resumption, broadcast handling — at parity with upstream `@cloudflare/ai-chat` 0.12.x on resume/recovery: resume dedupe, `isRecovering`, `cancelOnClientAbort`, pre-stream `cf_agent_stream_pending`, and `connectionError`. Deeper upstream features (the `useAgent` connection hook, the cross-tab observer, `isServerStreaming` / `isStreaming` flags) are on the roadmap.
-
-0.3.0 moves the transport to upstream's own `WebSocketChatTransport` from `agents/chat/transport` and fixes four client-side bugs — see [CHANGELOG](./CHANGELOG.md).
+Browser tests run with `agents` 0.34.1 and 0.36.0. They exercise the real Vue Chat and WebSocket transport with both generations of chat frames. See the [changelog](./CHANGELOG.md) for release details.
 
 ## Install
 
@@ -31,7 +29,7 @@ Peer dependencies (must also be installed):
 <script setup lang="ts">
 import { useAgentChat } from "agents-vue";
 
-const { chat, addToolOutput, addToolApprovalResponse, clearHistory, stop } = useAgentChat({
+const { chat, messages, addToolOutput, addToolApprovalResponse, clearHistory, stop } = useAgentChat({
   client: {
     agent: "MyAgent",          // Agent class name
     host: "agent.example.com", // your worker host
@@ -41,7 +39,7 @@ const { chat, addToolOutput, addToolApprovalResponse, clearHistory, stop } = use
 </script>
 
 <template>
-  <div v-for="message in chat.messages" :key="message.id">
+  <div v-for="message in messages" :key="message.id">
     <strong>{{ message.role }}:</strong>
     <template v-for="(part, i) in message.parts" :key="i">
       <span v-if="part.type === 'text'">{{ part.text }}</span>
@@ -76,6 +74,8 @@ Returns:
 | Field | Type | Description |
 |---|---|---|
 | `chat` | `Chat<ChatMessage>` | `@ai-sdk/vue` chat instance — reactive `messages`, `status`, `error`, plus `sendMessage`, `regenerate`. |
+| `messages` | `ComputedRef<ChatMessage[]>` | Display transcript with queued messages drawn once, after the streaming reply. |
+| `lastMessageList` | `ShallowRef<MessageListInfo \| undefined>` | Optional `connect` and `queuedMessageIds` from the last `cf_agent_chat_messages` frame. Cleared with history. |
 | `socket` | `AgentClient<AgentT, State>` | Underlying PartySocket. Typed RPC stub when `AgentT` is provided. |
 | `addToolOutput` | `function` | Submit a tool result. Sends `cf_agent_tool_result` and triggers continuation if enabled. |
 | `addToolApprovalResponse` | `function` | Resolve a human-in-the-loop tool approval. Sends `cf_agent_tool_approval` and triggers continuation. |
@@ -99,12 +99,36 @@ Returns:
 | `onOpen` | `(event: Event) => void` | — | WebSocket open. |
 | `onClose` | `(event: CloseEvent) => void` | — | WebSocket close. |
 | `onSocketError` | `(event: Event) => void` | — | Connection-level error. |
-| `onError` | `(error: Error) => void` | — | Chat-turn error from the AI SDK. |
+| `onTerminalError` | `({ requestId, body }) => "fail" \| "ignore"` | `"fail"` | Decide once per request whether to suppress a terminal error. |
+| `onError` | `(error: Error) => void` | — | Chat-turn error from the SDK or a replayed terminal frame. |
 | `onStateUpdate` | `(state: State, source: "server" \| "client") => void` | — | The agent's state, on connect and on every change the server broadcasts. |
 | `onFrame` | `(frame: unknown) => boolean \| void` | — | Every socket frame, parsed, **before** the chat protocol reads it. Return `true` to consume it. |
 | `mergeMessages` | `(onScreen, stored) => ChatMessage[]` | merge by id | How a reconnect's read of the stored transcript joins the one on screen. |
 | `resyncOnReconnect` | `boolean` | `true` | A replacement socket re-reads `get-messages` and merges it. Turn it off for a server that pushes its stored transcript to each connection as it opens. |
 | `sendOnlyNewMessages` | `boolean` | `false` | A send carries only the messages after the last one the server is known to hold, named as `afterMessageId`. The server must rebuild the rest. |
+
+### Terminal errors
+
+Use `onTerminalError` when your application retries interrupted turns. The hook asks once per request ID per tab, on the first frame with both `done: true` and `error: true`. A replay of that end does not ask or report the same failure again. Returning `"fail"`, throwing, and leaving the option unset all keep normal handling. An SDK request, an explicit `chat.resumeStream()`, or a request this tab lost mid-stream reports its terminal error through `chat.error` and `onError`. Simply observing another tab’s failure leaves this chat’s status unchanged.
+
+On a fresh load or reconnect with no interrupted request, Vue observes an automatic replay without failing the chat, while Cloudflare’s React hook can surface that historical error through its mount reader.
+
+```ts
+const retrying = new Set<string>();
+
+useAgentChat({
+  client: { agent: "MyAgent", name: "session-id" },
+  onTerminalError: ({ requestId }) => retrying.has(requestId) ? "ignore" : "fail",
+});
+```
+
+Returning `"ignore"` keeps the partial reply and closes any attached reader cleanly. The hook schedules no retry. A named continuation appends to that reply. A fresh attempt replaces the partial if it is still the last message. After another question arrives, the hook waits for the new attempt’s terminal frame to confirm the original question through `messageIds`. Without that confirmation, it keeps both replies. On an automatic history replay, ignoring the error still records the stored reply for a retry.
+
+With resume enabled, a socket closing mid-reply is reported only if the probe finds nothing to resume or the connection gives up. If that same request resumes later, its chunks clear the socket error and update the reply. A terminal error can still set `chat.error`, but `onError` fires only once per request. While a newer send is pending, the earlier request’s result leaves the newer send’s status and error alone. Non-terminal errors follow the SDK’s usual path.
+
+### Transcript lists
+
+Render `messages` to include questions the server has queued. The underlying `chat.messages` holds the working transcript, so a send omits the queue and a streamed reply stays ahead of it. A list without `queuedMessageIds` puts every message back in the working transcript. A list marked `connect: true` preserves questions buffered by the socket while disconnected.
 
 ### `onFrame` — your own frames
 
@@ -125,11 +149,7 @@ useAgentChat({
 
 ### `mergeMessages` — what a reconnect does to the transcript
 
-`AIChatAgent` pushes no snapshot on connect, so a replacement socket re-reads the stored transcript,
-unless `resyncOnReconnect` is off — and that read is a round trip of its own: it can be issued
-before a turn is persisted and land after the socket has already delivered the finished answer. The
-default merges by id with the stored copy winning and anything only on screen kept after it. Pass
-your own policy to decide differently.
+By default a replacement socket reads the stored transcript. That read can start before a turn is persisted and land after the socket has delivered the finished answer. The default policy merges by id with the stored copy winning and anything only on screen kept after it. Pass your own policy to decide which copy is fresher.
 
 ```ts
 import type { UIMessage } from "ai";
@@ -158,16 +178,7 @@ useAgentChat({
 
 ### `resyncOnReconnect` — a server that pushes its own snapshot
 
-`AIChatAgent` sends a connecting client nothing of the transcript, which is why a replacement socket
-re-reads `get-messages`. A server that sends each connection its stored transcript as it opens, as a
-`cf_agent_chat_messages` frame, makes that read a second copy of the same transcript. With
-`resyncOnReconnect: false` a replacement socket reads nothing. The frames it is pushed are held until
-it knows what became of the stream it lost, at most three seconds, and the latest is merged through
-`mergeMessages` like a read; later ones are applied as any broadcast is.
-
-Only a reconnect is affected. The first open's `get-messages` seed runs unless `initialMessages` is
-passed, with this option on or off, so a client whose server pushes the transcript on every
-connection passes both:
+If the server pushes its transcript on every open, set `resyncOnReconnect: false` to skip the second read. A replacement socket holds incoming snapshots for up to three seconds while it learns what became of the interrupted stream, then merges the latest through `mergeMessages`. Pass `initialMessages` to skip the first open's history read too.
 
 ```ts
 useAgentChat({
@@ -246,7 +257,7 @@ const { addToolApprovalResponse } = useAgentChat({ /* ... */ });
 await addToolApprovalResponse({ id: approvalId, approved: true });
 ```
 
-The composable matches the approval id against a `tool-approve` part in `chat.messages` and forwards `cf_agent_tool_approval` to the server. If no match exists it warns to the console and bails — no SDK crash.
+The composable matches the approval id in `chat.messages` and sends it with the tool call id. Only the approving tab runs an approved tool declared in `tools`. Its result triggers continuation once. Server tools continue on approval. If there is no matching call, the hook warns and skips the update.
 
 ### `WebSocketChatTransport`
 
@@ -307,6 +318,8 @@ pnpm typecheck
 pnpm lint
 pnpm build
 ```
+
+The build and browser tests bundle the public `StreamAccumulator` export in isolation. This keeps Node-only initialization in `agents/chat` out of the browser. The installed `agents` peer supplies the client and transport at runtime.
 
 Releases are driven by [`changelogen`](https://github.com/unjs/changelogen) with conventional commits. `pnpm release` runs lint, typecheck, test and build, then `changelogen --release --push`: it bumps the version from the commits since the last tag, writes `CHANGELOG.md`, commits, tags and pushes, and the tag's `release` workflow publishes to npm.
 
