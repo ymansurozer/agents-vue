@@ -502,6 +502,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   const autoContinueAfterToolResult = options.autoContinueAfterToolResult ?? true;
   const activeRequestIds = new Set<string>();
   const lostRequests = new Map<string, LostRequest>();
+  // The screen can be ahead of storage while the same stream resumes. A different
+  // request continuing that reply needs the stored prefix, even if no end arrived.
+  const recoverySnapshots = new Map<string, { lost: LostRequest; reply: ChatMessage }>();
   const handledRequestIds = new Set<string>();
   const clearedRequestIds = new Set<string>();
   let pendingRequestId: string | undefined;
@@ -534,6 +537,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     lost: LostRequest | null;
     offered: string | null | undefined;
     snapshot: ChatMessage[] | null | undefined;
+    readActivity?: ReadonlySet<string>;
     frames: ProtocolMessage<ChatMessage>[];
     released: boolean;
   }
@@ -596,6 +600,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   const connectionState = ref<"connected" | "reconnecting">("connected");
   /** Whether this socket is a replacement that owes the transcript a read from storage. */
   let resyncPending = false;
+  // A read can be newer or older than a concurrent socket update. Give the
+  // merge policy the original rows. Only untouched replies can seed a retry.
+  let historyActivity: Set<string> | undefined;
   /** Whether a turn this client is only watching is streaming. Gates the dispatch below. */
   const isServerStreaming = ref(false);
 
@@ -757,7 +764,19 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     settleLost(lost, lost.socketError);
   }
 
-  function finishLost(lost: LostRequest, error?: Error) {
+  function rememberStoredReplies(stored: ChatMessage[], changed?: ReadonlySet<string>) {
+    recoverySnapshots.clear();
+    for (const lost of lostRequests.values()) {
+      if (!lost.messageId || changed?.has(lost.messageId)) continue;
+      const reply = stored.find(message => message.id === lost.messageId && message.role === "assistant");
+      if (reply) recoverySnapshots.set(reply.id, { lost, reply });
+    }
+  }
+
+  function finishLost(lost: LostRequest, error?: Error, ignored = false) {
+    if (!ignored && lost.messageId && recoverySnapshots.get(lost.messageId)?.lost === lost) {
+      recoverySnapshots.delete(lost.messageId);
+    }
     if (lostRequests.delete(lost.streamId)) settleLost(lost, error);
   }
 
@@ -969,6 +988,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     if (cancel) void stop();
     drawingStreamId = null;
     streamMessageIds.clear();
+    recoverySnapshots.clear();
+    historyActivity = undefined;
     resetToolContinuation();
     isRecovering.value = false;
     isServerStreaming.value = false;
@@ -1097,6 +1118,11 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
     if (observed?.streamId !== id || (data.replay && chunkData?.type === "start")) {
       const named = data.continuation ? data.messageId : undefined;
+      const recovery = named && chunkData?.type === "start" && recoverySnapshots.get(named);
+      if (recovery && recovery.lost.streamId !== id) {
+        finishLost(recovery.lost);
+        chat.messages = chat.messages.map(message => message.id === named ? recovery.reply : message);
+      }
       const seed = named ? chat.messages.find((message) => message.id === named) : undefined;
       observed = {
         streamId: id,
@@ -1112,6 +1138,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
     const { accumulator } = observed;
     if (chunkData && !alreadyApplied) {
+      if (!data.replay) invalidateSnapshot(id);
       accumulator.applyChunk(chunkData.type === "start" && data.continuation && data.messageId
         ? { ...chunkData, messageId: data.messageId }
         : chunkData);
@@ -1195,6 +1222,15 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
   }
 
+  function invalidateSnapshot(id: string) {
+    const messageId = lostRequests.get(id)?.messageId;
+    if (!messageId) return;
+    historyActivity?.add(messageId);
+    if (recoverySnapshots.get(messageId)?.lost.streamId === id) {
+      recoverySnapshots.delete(messageId);
+    }
+  }
+
   function noteDrawing(id: string, data: ProtocolMessage<ChatMessage>) {
     if (data.done || data.error) {
       drawingStreamId = drawingStreamId === id ? null : drawingStreamId;
@@ -1260,6 +1296,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
 
     if (snapshot) {
+      rememberStoredReplies(snapshot, pending.readActivity);
       chat.messages = reconciledTranscript(chat.messages, snapshot, lost, lostStreamGone);
       heldMessageIds = idsOf(snapshot);
       followTranscript();
@@ -1335,6 +1372,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       switch (data.type) {
         // Full message list sync (sent on connect, and after every appendMessage / turn).
         case "cf_agent_chat_messages": {
+          historyActivity = undefined;
           const { connect, queuedMessageIds, messages: incoming = [] } = data;
           lastMessageList.value = { connect, queuedMessageIds };
           const waiting = new Set(queuedMessageIds);
@@ -1346,10 +1384,12 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           if (reconnect) {
             if (waiting.size) chat.messages = current;
             reconnect.snapshot = stored;
+            reconnect.readActivity = undefined;
             settleReconnect();
             break;
           }
 
+          rememberStoredReplies(stored);
           const next = chat.status === "streaming" || chat.status === "submitted" || isServerStreaming.value
             ? preserveActiveStreamMessages(current, stored)
             : stored;
@@ -1368,6 +1408,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         // Single message update (e.g. tool result applied)
         case "cf_agent_message_updated":
           if (data.message) {
+            historyActivity?.add(data.message.id);
+            if (reconnect?.snapshot) reconnect.snapshot = replaceUpdatedMessage(reconnect.snapshot, data.message);
+            recoverySnapshots.delete(data.message.id);
             chat.messages = replaceUpdatedMessage(chat.messages, data.message);
             holdThrough(data.message.id);
           }
@@ -1488,7 +1531,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             if (messageId) interruptedReply = { messageId, questionId: data.messageIds?.at(-1) };
           }
           if (data.done && data.outcome !== "recovering") {
-            if (lost) finishLost(lost, data.error && !ignored ? new Error(data.body || "Stream error") : undefined);
+            if (lost) {
+              const error = data.error && !ignored ? new Error(data.body || "Stream error") : undefined;
+              finishLost(lost, error, ignored);
+            }
             // A cancelled reader retains its id until the server confirms the end.
             if (!transport.activeServerTurnId && !isResumingToolContinuation) activeRequestIds.delete(data.id);
           }
@@ -1503,7 +1549,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             // The SDK starts a resumed message from scratch unless a tool is pending.
             // Draw named continuations with the observer so the stored prefix survives.
             // The transport still owns cancellation and receives the terminal frame.
-            if (!(data.continuation && data.messageId) && observed?.streamId !== data.id) return;
+            if (!(data.continuation && data.messageId) && observed?.streamId !== data.id) {
+              if (!data.replay && !data.done && data.body?.trim()) invalidateSnapshot(data.id);
+              return;
+            }
             if (!data.done && !data.error) decision.forwarded = null;
           }
 
@@ -1621,6 +1670,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     unpublishedReplaySeqs.clear();
     isRecovering.value = false;
     connectionState.value = "reconnecting";
+    historyActivity = undefined;
     resyncPending = options.resyncOnReconnect !== false;
     // PartySocket dispatches CloseEvent here; widen narrowly for the callback.
     if (options.onClose && event instanceof CloseEvent) {
@@ -1699,15 +1749,21 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
 
   /** What a reconnect reads, merged rather than taken wholesale. See the `mergeMessages` option. */
   async function resyncMessages() {
+    const activity = new Set<string>();
+    historyActivity = activity;
     const stored = await fetchStoredMessages();
+    if (historyActivity !== activity) return;
+    historyActivity = undefined;
 
     if (reconnect) {
       reconnect.snapshot = stored ?? reconnect.snapshot ?? null;
+      reconnect.readActivity = activity;
       settleReconnect();
       return;
     }
 
     if (stored) {
+      rememberStoredReplies(stored, activity);
       chat.messages = (options.mergeMessages ?? mergeById)(chat.messages, stored);
       heldMessageIds = idsOf(stored);
     }
