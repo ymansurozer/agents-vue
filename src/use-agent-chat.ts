@@ -502,6 +502,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   const autoContinueAfterToolResult = options.autoContinueAfterToolResult ?? true;
   const activeRequestIds = new Set<string>();
   const lostRequests = new Map<string, LostRequest>();
+  // The screen can be ahead of storage while the same stream resumes. A different
+  // request continuing that reply needs the stored prefix, even if no end arrived.
+  const recoverySnapshots = new Map<string, { lost: LostRequest; reply: ChatMessage }>();
   const handledRequestIds = new Set<string>();
   const clearedRequestIds = new Set<string>();
   let pendingRequestId: string | undefined;
@@ -757,7 +760,19 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     settleLost(lost, lost.socketError);
   }
 
-  function finishLost(lost: LostRequest, error?: Error) {
+  function rememberStoredReplies(stored: ChatMessage[]) {
+    recoverySnapshots.clear();
+    for (const lost of lostRequests.values()) {
+      if (!lost.messageId) continue;
+      const reply = stored.find(message => message.id === lost.messageId && message.role === "assistant");
+      if (reply) recoverySnapshots.set(reply.id, { lost, reply });
+    }
+  }
+
+  function finishLost(lost: LostRequest, error?: Error, ignored = false) {
+    if (!ignored && lost.messageId && recoverySnapshots.get(lost.messageId)?.lost === lost) {
+      recoverySnapshots.delete(lost.messageId);
+    }
     if (lostRequests.delete(lost.streamId)) settleLost(lost, error);
   }
 
@@ -969,6 +984,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     if (cancel) void stop();
     drawingStreamId = null;
     streamMessageIds.clear();
+    recoverySnapshots.clear();
     resetToolContinuation();
     isRecovering.value = false;
     isServerStreaming.value = false;
@@ -1097,6 +1113,11 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
     if (observed?.streamId !== id || (data.replay && chunkData?.type === "start")) {
       const named = data.continuation ? data.messageId : undefined;
+      const recovery = named && chunkData?.type === "start" && recoverySnapshots.get(named);
+      if (recovery && recovery.lost.streamId !== id) {
+        finishLost(recovery.lost);
+        chat.messages = chat.messages.map(message => message.id === named ? recovery.reply : message);
+      }
       const seed = named ? chat.messages.find((message) => message.id === named) : undefined;
       observed = {
         streamId: id,
@@ -1260,6 +1281,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
 
     if (snapshot) {
+      rememberStoredReplies(snapshot);
       chat.messages = reconciledTranscript(chat.messages, snapshot, lost, lostStreamGone);
       heldMessageIds = idsOf(snapshot);
       followTranscript();
@@ -1350,6 +1372,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             break;
           }
 
+          rememberStoredReplies(stored);
           const next = chat.status === "streaming" || chat.status === "submitted" || isServerStreaming.value
             ? preserveActiveStreamMessages(current, stored)
             : stored;
@@ -1368,6 +1391,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         // Single message update (e.g. tool result applied)
         case "cf_agent_message_updated":
           if (data.message) {
+            recoverySnapshots.delete(data.message.id);
             chat.messages = replaceUpdatedMessage(chat.messages, data.message);
             holdThrough(data.message.id);
           }
@@ -1488,7 +1512,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             if (messageId) interruptedReply = { messageId, questionId: data.messageIds?.at(-1) };
           }
           if (data.done && data.outcome !== "recovering") {
-            if (lost) finishLost(lost, data.error && !ignored ? new Error(data.body || "Stream error") : undefined);
+            if (lost) {
+              const error = data.error && !ignored ? new Error(data.body || "Stream error") : undefined;
+              finishLost(lost, error, ignored);
+            }
             // A cancelled reader retains its id until the server confirms the end.
             if (!transport.activeServerTurnId && !isResumingToolContinuation) activeRequestIds.delete(data.id);
           }
@@ -1708,6 +1735,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
 
     if (stored) {
+      rememberStoredReplies(stored);
       chat.messages = (options.mergeMessages ?? mergeById)(chat.messages, stored);
       heldMessageIds = idsOf(stored);
     }
