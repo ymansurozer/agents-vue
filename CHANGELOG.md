@@ -1,6 +1,27 @@
 # Changelog
 
 
+## v0.7.0
+
+[compare changes](https://github.com/ymansurozer/agents-vue/compare/v0.6.0...v0.7.0)
+
+### 🚀 Enhancements
+
+- Add `onTerminalError({ requestId, body })` for apps that retry interrupted turns. Return `"ignore"` to keep the partial reply and close its reader cleanly. Returning `"fail"`, throwing or omitting the option preserves normal handling. Replays share one decision per request ID per tab. [#6](https://github.com/ymansurozer/agents-vue/pull/6)
+- Expose `connect` and `queuedMessageIds` through `lastMessageList`. Render `messages` to see queued questions after the streaming reply. Queued questions stay out of the SDK transcript and stored-history tracking until stored. Connect snapshots preserve buffered sends.
+- Support named continuations through `messageId`. A fresh retry can replace an interrupted reply. If a newer question has arrived, the terminal frame’s origin IDs identify which reply to replace.
+- Include outstanding `requestIds` in resume probes and `approvalId` in approval responses. Only the approving tab executes the client tool and requests its continuation.
+- Cancel pending requests by ID and send `continuation: true` when stopping a continuation before its request ID is known.
+
+### 🩹 Fixes
+
+- Hold socket errors through reconnect and report at most one failure per lost request on both frame orders. The 0.12.3 React hook could report both the socket close and the replayed failure. A late resume can still update the reply and clear a reported socket error. A newer pending send keeps its status and remains the target of Stop.
+- Keep a fresh load or an idle reconnect out of the error state when an automatic probe replays a historical failure. Cloudflare’s React mount reader can surface that old error. An explicit SDK resume still reports it in Vue.
+- Retry a pending probe after another socket drop. Ignore late chunks after clearing history. A clear received from another tab resets local history without sending a cancel.
+- Normalize socket and history paths so trailing slashes on a base path or prefix cannot create empty segments.
+- Support `agents` 0.34.1 and 0.36.0 in the browser. Handle observer transitions locally and bundle the public stream accumulator separately from the Node-only initialization in `agents/chat`.
+- Forward the requested version from `pnpm release -r` to changelogen. [#5](https://github.com/ymansurozer/agents-vue/pull/5)
+
 ## v0.6.0
 
 [compare changes](https://github.com/ymansurozer/agents-vue/compare/v0.5.1...v0.6.0)
