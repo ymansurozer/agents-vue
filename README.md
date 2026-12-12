@@ -100,7 +100,7 @@ Returns:
 | `onClose` | `(event: CloseEvent) => void` | — | WebSocket close. |
 | `onSocketError` | `(event: Event) => void` | — | Connection-level error. |
 | `onTerminalError` | `({ requestId, body }) => "fail" \| "ignore"` | `"fail"` | Decide how to handle each live or replayed terminal error. |
-| `onError` | `(error: Error) => void` | — | Chat-turn error from the AI SDK. |
+| `onError` | `(error: Error) => void` | — | Chat-turn error from the SDK or a replayed terminal frame. |
 | `onStateUpdate` | `(state: State, source: "server" \| "client") => void` | — | The agent's state, on connect and on every change the server broadcasts. |
 | `onFrame` | `(frame: unknown) => boolean \| void` | — | Every socket frame, parsed, **before** the chat protocol reads it. Return `true` to consume it. |
 | `mergeMessages` | `(onScreen, stored) => ChatMessage[]` | merge by id | How a reconnect's read of the stored transcript joins the one on screen. |
@@ -109,7 +109,7 @@ Returns:
 
 ### Terminal errors
 
-Use `onTerminalError` when your application takes responsibility for retrying an interrupted turn. The hook calls it once per `cf_agent_use_chat_response` frame with both `done: true` and `error: true`, including replays. A missing or throwing callback preserves normal error handling. Errors before the terminal frame follow the SDK's usual path.
+Use `onTerminalError` when your application takes responsibility for retrying an interrupted turn. The hook calls it once per `cf_agent_use_chat_response` frame with both `done: true` and `error: true`, including replays. Returning `"fail"` or throwing sets `chat.status` to `"error"` and reports the frame body through `chat.error` and `onError`, including when the socket observer receives the end without an SDK reader. Without the option, SDK requests and their interrupted resumes report failures as usual. Observing another tab’s error alone leaves the chat status unchanged. Errors before the terminal frame follow the SDK's usual path.
 
 ```ts
 const retrying = new Set<string>();
@@ -120,7 +120,7 @@ useAgentChat({
 });
 ```
 
-Ignoring the frame closes its reader without failing the chat. The partial reply stays visible. A continuation can name its target with `messageId`, and a fresh attempt can replace the interrupted tail. The callback itself schedules no retry. With resume enabled, a socket closing mid-reply is reported through `onError` only if the probe finds nothing to resume or the connection gives up.
+Ignoring the frame closes its reader without failing the chat. The partial reply stays visible. A continuation can name its target with `messageId`, and a fresh attempt can replace the interrupted tail. The callback itself schedules no retry. With resume enabled, a socket closing mid-reply is reported through `onError` only if the probe finds nothing to resume or the connection gives up. If the server replays a terminal failure for the interrupted request, its body takes precedence over the socket error.
 
 ### Transcript lists
 

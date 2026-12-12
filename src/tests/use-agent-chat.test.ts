@@ -2777,41 +2777,104 @@ describe("useAgentChat — terminal errors", () => {
   const response = "cf_agent_use_chat_response";
   const failure = { type: response, body: "Interrupted", error: true, done: true };
   const partial = (client: MockSocket, id: string, replay = false) => {
+    let seq = 0;
     for (const chunk of [
       { type: "start", messageId: "reply" },
       { type: "text-start", id: "text" },
       { type: "text-delta", id: "text", delta: "Partial" },
     ]) {
-      client.emitMessage({ type: response, id, replay, body: JSON.stringify(chunk) });
+      client.emitMessage({ type: response, id, seq: seq++, done: false, ...(replay && { replay }), body: JSON.stringify(chunk) });
     }
   };
 
-  it.each(["live", "probe", "cancel", "load", "replay"])("ignores one %s error and continues once", async (path) => {
-    const onTerminalError = vi.fn<NonNullable<UseAgentChatOptions["onTerminalError"]>>(() => "ignore");
+  async function aiChat0123Replay(client: MockSocket, id: string) {
+    client.emitMessage({ type: "cf_agent_stream_resuming", id });
+    await tick();
+    expect(client.lastSentOfType("cf_agent_stream_resume_ack")?.id).toBe(id);
+    partial(client, id, true);
+    client.emitMessage({ ...failure, id });
+  }
+
+  async function aiChat0126Replay(client: MockSocket, id: string, probeOnly: boolean) {
+    if (!probeOnly) {
+      client.emitMessage({ type: "cf_agent_stream_resuming", id });
+      await tick();
+      expect(client.lastSentOfType("cf_agent_stream_resume_ack")?.id).toBe(id);
+    }
+    client.emitMessage({ type: "cf_agent_chat_messages", messages: [userMessage("Hello"), assistantMessage("Partial", "reply")] });
+    await tick();
+    client.emitMessage({ ...failure, id, replay: true, outcome: "error" });
+    if (probeOnly) {
+      await tick();
+      client.emitMessage({ type: "cf_agent_stream_resume_none" });
+    }
+  }
+
+  const paths = ["live", "probe", "cancel", "load", "replay", "drop", "reader"];
+  it.each([
+    ...paths.flatMap(path => ["fail", "ignore"].map(mode => ({ path, mode }))),
+    ...["drop", "load", "probe"].map(path => ({ path, mode: "ignore and restart" })),
+    ...["default", "throw"].map(mode => ({ path: "drop", mode })),
+  ])("handles $path with $mode", async ({ path, mode }) => {
+    const onTerminalError = vi.fn<NonNullable<UseAgentChatOptions["onTerminalError"]>>(() => {
+      if (mode === "throw") throw new Error("callback failure");
+      return mode === "fail" ? "fail" : "ignore";
+    });
     const onError = vi.fn();
-    const { chat, client, unmount } = mountChat({ initialMessages: [], onTerminalError, onError });
+    const { chat, client, unmount } = mountChat({
+      initialMessages: [], resyncOnReconnect: false, onError,
+      onTerminalError: mode === "default" ? undefined : onTerminalError,
+    });
     let id = "previous";
-    if (path === "live" || path === "cancel") {
-      void chat.chat.sendMessage({ text: "Hello" });
+    if (path === "live" || path === "cancel" || path === "drop" || path === "reader") {
+      const sent = chat.chat.sendMessage(userMessage("Hello"));
       await tick();
       id = client.lastSentOfType<{ id: string }>("cf_agent_use_chat_request")!.id;
       partial(client, id);
       await tick();
       if (path === "cancel") await chat.stop();
-    } else {
+      if (path === "drop" || path === "reader") client.emit("close", new CloseEvent("close"));
+      else client.emitMessage({ ...failure, id, ...(path === "cancel" && { replay: true, outcome: "error" }) });
+      await sent;
+    }
+    if (path === "probe") {
+      client.emitMessage({ type: "cf_agent_stream_resuming", id });
+      client.emit("close", new CloseEvent("close"));
+    }
+    if (path !== "live" && path !== "cancel") {
+      if (path === "reader") void chat.chat.resumeStream();
       client.emit("open", new Event("open"));
       await tick();
-      if (path !== "probe") client.emitMessage({ type: "cf_agent_stream_resuming", id });
-      if (path === "replay") partial(client, id, true);
-      else client.emitMessage({ type: "cf_agent_chat_messages", messages: [assistantMessage("Partial", "reply")] });
+      expect(onError).not.toHaveBeenCalled();
+      if (path === "probe" || path === "drop" || path === "reader") {
+        expect(client.lastSentOfType("cf_agent_stream_resume_request")?.requestIds).toEqual([id]);
+      }
+      if (path === "replay") await aiChat0123Replay(client, id);
+      else await aiChat0126Replay(client, id, path === "probe");
     }
-    client.emitMessage({ ...failure, id, replay: path !== "live" });
-    if (path === "probe") client.emitMessage({ type: "cf_agent_stream_resume_none" });
     await tick();
-    expect(onTerminalError).toHaveBeenCalledExactlyOnceWith({ requestId: id, body: "Interrupted" });
+    if (mode !== "default") expect(onTerminalError).toHaveBeenCalledExactlyOnceWith({ requestId: id, body: "Interrupted" });
+    if (!mode.startsWith("ignore")) {
+      expect(chat.chat.status).toBe("error");
+      expect(chat.chat.error?.message).toBe("Interrupted");
+      expect(onError).toHaveBeenCalledExactlyOnceWith(new Error("Interrupted"));
+      unmount();
+      return;
+    }
     expect(chat.chat.status).toBe("ready");
     expect(onError).not.toHaveBeenCalled();
     expect(chat.chat.messages.at(-1)?.parts[0]).toMatchObject({ text: "Partial" });
+    if (mode === "ignore and restart") {
+      for (const chunk of [
+        { type: "start", messageId: "fresh" },
+        { type: "text-start", id: "more" },
+        { type: "text-delta", id: "more", delta: "New answer" },
+      ]) client.emitMessage({ type: response, id: "next", body: JSON.stringify(chunk) });
+      expect(chat.chat.messages.filter(m => m.role === "assistant").map(m => m.id)).toEqual(["fresh"]);
+      expect(chat.chat.messages.at(-1)?.parts[0]).toMatchObject({ text: "New answer" });
+      unmount();
+      return;
+    }
     for (const chunk of [
       { type: "start" },
       { type: "text-start", id: "more" },
@@ -2886,11 +2949,13 @@ describe("useAgentChat — interrupted resume", () => {
     client.emit("open", new Event("open"));
     await tick();
     expect(client.lastSentOfType("cf_agent_stream_resume_request")?.requestIds).toEqual(["stream"]);
-    client.emitMessage({ type: "cf_agent_chat_messages", messages: [] });
     if (answer === "idle") {
       client.emitMessage({ type: "cf_agent_stream_resume_none" });
     } else {
       client.emitMessage({ type: "cf_agent_stream_resuming", id: "stream" });
+      await tick();
+      expect(onError).not.toHaveBeenCalled();
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [] });
       client.emitMessage({ type: "cf_agent_use_chat_response", id: "stream", done: true, replay: true,
         body: answer === "ignore" ? "Interrupted" : "", error: answer === "ignore" });
     }
@@ -3015,13 +3080,15 @@ it("keeps the stored prefix of a named continuation on the SDK resume reader", a
   const reader = chat.chat.resumeStream();
   await tick();
   client.emitMessage({ type: "cf_agent_stream_resuming", id: "reader" });
+  client.emitMessage({ type: "cf_agent_chat_messages", messages: [assistantMessage("Stored")] });
   const frame = { type: "cf_agent_use_chat_response", id: "reader", continuation: true, replay: true };
   for (const chunk of [
     { type: "start" },
     { type: "text-start", id: "t" },
     { type: "text-delta", id: "t", delta: " partial" },
   ]) client.emitMessage({ ...frame, messageId: "a1", body: JSON.stringify(chunk) });
-  client.emitMessage({ ...frame, body: "Interrupted", done: true, error: true });
+  client.emitMessage({ ...frame, body: "", replayComplete: true });
+  client.emitMessage({ type: frame.type, id: frame.id, body: "Interrupted", done: true, error: true });
   await reader;
   expect(onTerminalError).toHaveBeenCalledExactlyOnceWith({ requestId: "reader", body: "Interrupted" });
   expect(chat.chat.status).toBe("ready");

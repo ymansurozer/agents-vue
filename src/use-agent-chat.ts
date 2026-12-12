@@ -1297,7 +1297,6 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         // Forward resume handshake to transport
         case "cf_agent_stream_resuming": {
           pendingRequestId = undefined;
-          if (data.id) resumableChat.settleSocketError(false);
           // The answer to the probe this socket sent on opening, naming a turn it did not start, is
           // watched through the fallback below rather than handed to the SDK: `ai` resumes into the
           // last message only when that has a tool call pending, and otherwise starts a second one.
@@ -1310,9 +1309,11 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           // twice, so the launch is abandoned here — one or the other, never both.
           const isEarlyToolContinuation = isResumingToolContinuation && !transport.isAwaitingResume();
 
+          const resumed = data.id && transport.handleStreamResuming({ id: data.id });
+          if (resumed) resumableChat.settleSocketError(false);
           if (
             data.id &&
-            !transport.handleStreamResuming({ id: data.id }) &&
+            !resumed &&
             !activeRequestIds.has(data.id) &&
             !fallbackAckedResumeRequestIds.has(data.id)
           ) {
@@ -1381,12 +1382,21 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             }
             return;
           }
+          // An explicit cancel detaches the reader but leaves its id active until the end.
+          if (data.done && data.replay && !transport.activeServerTurnId && !isResumingToolContinuation) {
+            activeRequestIds.delete(data.id);
+          }
           if (ignored || !data.error) resumableChat.settleSocketError(false);
+          else if (data.done && !activeRequestIds.has(data.id) && (options.onTerminalError || resumableChat.heldSocketError)) {
+            resumableChat.failReplay(data.body);
+          }
           if (ignored) {
+            const tail = chat.messages.at(-1);
+            const resuming = transport.isAwaitingResume() || transport.activeServerTurnId === data.id;
             interruptedMessageId = streamMessageIds.get(data.id) ??
               (observed?.streamId === data.id ? observed.accumulator.messageId : undefined) ??
               (reconnect?.lost?.streamId === data.id ? reconnect.lost.messageId : undefined) ??
-              interruptedMessageId;
+              (data.replay && resuming && tail?.role === "assistant" ? tail.id : interruptedMessageId);
           }
           trackStreamMessage(data.id, data);
           if (ignored) {
@@ -1483,7 +1493,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           }
           resumeInFlight = false;
           pendingRequestId = undefined;
-          if (heldAtStart && resumableChat.heldSocketError === heldAtStart && connectionState.value === "connected") {
+          if (heldAtStart && !probedFor?.offered && resumableChat.heldSocketError === heldAtStart && connectionState.value === "connected") {
             resumableChat.settleSocketError(true);
           }
 
