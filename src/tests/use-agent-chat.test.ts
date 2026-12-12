@@ -2933,7 +2933,7 @@ describe("useAgentChat — terminal errors", () => {
         mode === "ignore" ? before.map(value => value === "reply" ? "fresh" : value) : [...before, "fresh"];
       if (!extra.length) expect(chat.chat.messages.map(m => m.id)).toEqual(expected);
       client.emitMessage({ type: response, id: next, body: "", done: true, continuation,
-        ...(version === 6 && !continuation && { messageIds: [question.id] }) });
+        ...(!continuation && { messageIds: [question.id] }) });
       expect(chat.chat.messages.map(m => m.id)).toEqual(expected);
       if (!cleared) {
         const updated = chat.chat.messages.find(m => m.id === (continuation ? "reply" : "fresh"));
@@ -2972,7 +2972,7 @@ describe("useAgentChat — terminal errors", () => {
 
   function complete(client: MockSocket, id: string, version: number, questionId = question.id) {
     client.emitMessage({ type: response, id, done: true, body: "",
-      ...(version === 6 && { messageIds: [questionId], outcome: "completed" }) });
+      messageIds: [questionId], ...(version === 6 && { outcome: "completed" }) });
   }
 
   const recoveryCases = ["idle", "timeout", "flap", "giveUp", "idleEnd", "newer"].flatMap(path =>
@@ -3062,8 +3062,55 @@ describe("useAgentChat — terminal errors", () => {
     unmount();
   });
 
-  it.each([3, 6])("between 0.12.%i ignore", (version) => {
-    const { chat, client, unmount } = mountChat({ initialMessages: [question], onTerminalError: () => "ignore" });
+  it.each([3, 6].flatMap(version => ["clean", "error"].map(end => ({ version, end }))))(
+    "lateOffer 0.12.$version $end keeps the newer send pending and cancellable", async ({ version, end }) => {
+      const onError = vi.fn();
+      const onTerminalError = vi.fn<NonNullable<UseAgentChatOptions["onTerminalError"]>>(() => "fail");
+      const mounted = mountChat({ initialMessages: [], resyncOnReconnect: false, onError, onTerminalError });
+      const { chat, client, unmount } = mounted;
+      const id = await drop(mounted);
+      client.emit("open", new Event("open"));
+      await tick();
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [question, reply] });
+      const probeId = client.lastSentOfType("cf_agent_stream_resume_request")?.probeId;
+      client.emitMessage({ type: "cf_agent_stream_resume_none", probeId });
+      await tick();
+      expect(chat.chat.error?.message).toBe("WebSocket closed mid-stream");
+      const second = chat.chat.sendMessage(later[0]);
+      await tick();
+      const next = client.lastSentOfType<{ id: string }>("cf_agent_use_chat_request")!.id;
+      await offer(client, id);
+      const error = version === 3 ? aiChat0123Replay(client, id, "liveAfter") : aiChat0126Replay(client, id, "liveAfter");
+      if (end === "clean") complete(client, id, version);
+      else client.emitMessage(error);
+      await tick();
+      expect(chat.chat.status).toBe("submitted");
+      expect(chat.chat.error).toBeUndefined();
+      expect(chat.chat.messages.map(m => m.id)).toEqual(["u1", "reply", "u2"]);
+      expect(onError).toHaveBeenCalledOnce();
+      expect(onTerminalError).toHaveBeenCalledTimes(end === "clean" ? 0 : 1);
+      await chat.stop();
+      expect(client.lastSentOfType("cf_agent_chat_request_cancel")?.id).toBe(next);
+      await second;
+      unmount();
+    },
+  );
+
+  function observedChat(initialMessages: UIMessage[]) {
+    const onError = vi.fn();
+    const onTerminalError = vi.fn<NonNullable<UseAgentChatOptions["onTerminalError"]>>(() => "ignore");
+    const mounted = mountChat({ initialMessages, resyncOnReconnect: false, onError, onTerminalError });
+    function checkResult(decisions: number) {
+      expect(mounted.chat.chat.status).toBe("ready");
+      expect(mounted.chat.chat.error).toBeUndefined();
+      expect(onError).not.toHaveBeenCalled();
+      expect(onTerminalError).toHaveBeenCalledTimes(decisions);
+    }
+    return { ...mounted, checkResult };
+  }
+
+  it.each([3, 6])("betweenWithIds 0.12.%i ignore", (version) => {
+    const { chat, client, unmount, checkResult } = observedChat([question]);
     partial(client, "previous");
     client.emitMessage({ ...failure, id: "previous" });
     client.emitMessage({ type: "cf_agent_chat_messages", messages: [question, reply, later[0]] });
@@ -3073,30 +3120,31 @@ describe("useAgentChat — terminal errors", () => {
     expect(chat.chat.messages.map(m => m.id)).toEqual(["u1", "reply", "u2", "a2"]);
     answer(client, "retry", "fresh");
     complete(client, "retry", version);
-    expect(chat.chat.messages.map(m => m.id)).toEqual(version === 6
-      ? ["u1", "fresh", "u2", "a2"] : ["u1", "reply", "u2", "a2", "fresh"]);
+    expect(chat.chat.messages.map(m => m.id)).toEqual(["u1", "fresh", "u2", "a2"]);
+    checkResult(1);
     unmount();
   });
 
-  it.each(["ambiguous", "unheld"])("%s 0.12.6 ignore", async (path) => {
-    const { chat, client, unmount } = mountChat({ initialMessages: [], onTerminalError: () => "ignore" });
+  it.each(["ambiguous", "unheld", "noOrigin"])("%s 0.12.6 ignore", async (path) => {
+    const { chat, client, unmount, checkResult } = observedChat([]);
     client.emit("open", new Event("open"));
     await tick();
     await offer(client, "previous");
-    const messages = path === "ambiguous" ? [question, reply, assistantMessage("Other")] : [question];
+    const messages = path === "ambiguous" ? [question, reply, assistantMessage("Other")] : path === "noOrigin" ? [question, reply] : [question];
     client.emitMessage({ type: "cf_agent_chat_messages", messages });
     if (path === "unheld") chat.chat.messages = [question, reply];
-    client.emitMessage({ ...replayedEnd, id: "previous" });
+    client.emitMessage({ ...replayedEnd, id: "previous", ...(path === "noOrigin" && { messageIds: undefined }) });
     answer(client, "retry", "fresh");
     complete(client, "retry", 6);
     expect(chat.chat.messages.map(m => m.id)).toEqual(path === "ambiguous"
-      ? ["u1", "reply", "a1", "fresh"] : ["u1", "reply", "fresh"]);
+      ? ["u1", "reply", "a1", "fresh"] : path === "noOrigin" ? ["u1", "fresh"] : ["u1", "reply", "fresh"]);
+    checkResult(1);
     unmount();
   });
 
   it.each(["clearObserved", "clearLost"])("%s 0.12.6 default", async (path) => {
-    const mounted = mountChat({ initialMessages: path === "clearLost" ? [] : [question], resyncOnReconnect: false });
-    const { chat, client, unmount } = mounted;
+    const mounted = observedChat(path === "clearLost" ? [] : [question]);
+    const { chat, client, unmount, checkResult } = mounted;
     let id = "previous";
     if (path === "clearLost") {
       id = await drop(mounted);
@@ -3111,14 +3159,13 @@ describe("useAgentChat — terminal errors", () => {
     partial(client, id);
     complete(client, id, 6);
     expect(chat.chat.messages).toEqual([]);
-    expect(chat.chat.status).toBe("ready");
+    checkResult(0);
     unmount();
   });
 
   it.each(["different", "finished"])("%s 0.12.6 default", async (path) => {
-    const onError = vi.fn();
-    const mounted = mountChat({ initialMessages: [], resyncOnReconnect: false, onError });
-    const { chat, client, unmount } = mounted;
+    const mounted = observedChat([]);
+    const { chat, client, unmount, checkResult } = mounted;
     const id = await drop(mounted);
     client.emit("open", new Event("open"));
     await tick();
@@ -3129,15 +3176,13 @@ describe("useAgentChat — terminal errors", () => {
     complete(client, offered, 6);
     await tick();
     giveUp(client);
-    expect(onError).not.toHaveBeenCalled();
-    expect(chat.chat.status).toBe("ready");
-    expect(chat.chat.error).toBeUndefined();
     expect(chat.chat.messages.map(m => m.id)).toEqual(["u1", offered === id ? "reply" : "a2"]);
+    checkResult(0);
     unmount();
   });
 
   it("cancelledOffer 0.12.6 default", async () => {
-    const { chat, client, unmount } = mountChat({ initialMessages: [], resyncOnReconnect: false });
+    const { chat, client, unmount, checkResult } = observedChat([]);
     const sent = chat.chat.sendMessage(question);
     await tick();
     const id = client.lastSentOfType<{ id: string }>("cf_agent_use_chat_request")!.id;
@@ -3152,6 +3197,7 @@ describe("useAgentChat — terminal errors", () => {
     await chat.stop();
     expect(client.sent().filter(m => m.type === "cf_agent_chat_request_cancel")).toHaveLength(1);
     expect(chat.chat.messages.map(m => m.id)).toEqual(["u1", "reply"]);
+    checkResult(0);
     unmount();
   });
 

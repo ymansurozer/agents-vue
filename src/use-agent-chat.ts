@@ -1424,7 +1424,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             // ACK this offer at most once per socket (else a duplicate offer replays the
             // chunk buffer twice). Track the observed turn so an explicit stop() can cancel
             // it, and clear the recovery hint now that a recovered turn is streaming live.
-            transport.observeServerTurn(data.id);
+            if (!transport.activeServerTurnId || !activeRequestIds.has(transport.activeServerTurnId)) transport.observeServerTurn(data.id);
             isRecovering.value = false;
             socket.send(JSON.stringify({ type: "cf_agent_stream_resume_ack", id: data.id }));
           }
