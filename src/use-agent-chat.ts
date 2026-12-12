@@ -900,7 +900,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   function clearLocalHistory() {
     for (const id of activeRequestIds) clearedRequestIds.add(id);
     if (transport.activeServerTurnId) clearedRequestIds.add(transport.activeServerTurnId);
-    void stop();
+    resumableChat.settleSocketError(false);
     resetToolContinuation();
     isRecovering.value = false;
     isServerStreaming.value = false;
@@ -913,6 +913,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   }
 
   function clearHistory() {
+    if (chat.status === "streaming" || chat.status === "submitted") void stop();
     clearLocalHistory();
     socket.send(JSON.stringify({ type: "cf_agent_chat_clear" }));
   }
@@ -1375,6 +1376,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             if (data.done || data.error) {
               clearedRequestIds.delete(data.id);
               activeRequestIds.delete(data.id);
+            } else {
+              decisions.set(event, null);
             }
             return;
           }

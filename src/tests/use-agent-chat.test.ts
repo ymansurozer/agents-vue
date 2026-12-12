@@ -92,6 +92,23 @@ afterEach(() => {
 // ── clearHistory ────────────────────────────────────────────────
 
 describe("useAgentChat — clearHistory", () => {
+  it("resets a received clear without cancelling the active request", async () => {
+    const { chat, client, unmount } = mountChat({ cancelOnClientAbort: true });
+    const sent = chat.chat.sendMessage(userMessage("Hello"));
+    await tick();
+    const id = client.lastSentOfType("cf_agent_use_chat_request")?.id;
+    const frame = { type: "cf_agent_use_chat_response", id };
+    client.emitMessage({ ...frame, body: JSON.stringify({ type: "start", messageId: "reply" }) });
+    await tick();
+    client.emitMessage({ type: "cf_agent_chat_clear" });
+    expect(client.lastSentOfType("cf_agent_chat_request_cancel")).toBeUndefined();
+    client.emitMessage({ ...frame, body: JSON.stringify({ type: "text-start", id: "late" }) });
+    client.emitMessage({ ...frame, body: "", done: true });
+    await sent;
+    expect(chat.chat.messages).toEqual([]);
+    unmount();
+  });
+
   it("clears local state and sends cf_agent_chat_clear", async () => {
     const { chat, client, unmount } = mountChat({
       initialMessages: [userMessage("hi"), assistantMessage("hello")],
