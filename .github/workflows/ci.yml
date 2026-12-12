@@ -12,6 +12,9 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        agents: ["0.34.1", "0.36.0"]
     steps:
       - uses: actions/checkout@v4
       - run: corepack enable
@@ -20,6 +23,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm add -D agents@${{ matrix.agents }}
       - run: pnpm exec playwright install chromium --with-deps
       - run: pnpm lint
       - run: pnpm typecheck
