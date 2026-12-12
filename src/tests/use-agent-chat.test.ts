@@ -2369,6 +2369,119 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
     unmount();
   });
 
+  function holdHistoryRead() {
+    let answer!: (messages: UIMessage[]) => void;
+    const pending = new Promise<Response>(resolve => {
+      answer = messages => resolve(Response.json(messages));
+    });
+    vi.stubGlobal("fetch", () => pending);
+    return answer;
+  }
+
+  it.each(["withheld", "ignored", "new snapshot", "late read"])("keeps a completed step drawn after reconnect (%s)", async mode => {
+    const question = userMessage("Check the record.");
+    const read = mode === "new snapshot" || mode === "late read" ? holdHistoryRead() : undefined;
+    const { chat, client, unmount } = mountChat({
+      initialMessages: [question], resyncOnReconnect: !!read, onTerminalError: () => "ignore",
+    });
+    try {
+      const first = committedReply();
+      const target = { messageId: first.id };
+      const original = (chunk: unknown) => respond(client, "original", chunk, { continuation: false });
+      original({ type: "start", messageId: first.id });
+      original({ type: "start-step" });
+      original({ type: "text-start", id: "one" });
+      original({ type: "text-delta", id: "one", delta: "Starting." });
+      original({ type: "text-end", id: "one" });
+      original({ type: "finish-step" });
+      client.emit("close", new CloseEvent("close"));
+      await openAndProbe(client);
+      client.emitMessage({ type: "cf_agent_stream_resuming", id: "original" });
+      if (mode !== "late read") client.emitMessage({ type: "cf_agent_chat_messages", messages: [question, first] });
+      respond(client, "original", { type: "start" }, { ...target, replay: true });
+      endReplay(client, "original");
+      const live = (chunk: unknown) => respond(client, "original", chunk, target);
+      live({ type: "start-step" });
+      live({ type: "text-start", id: "two" });
+      live({ type: "text-delta", id: "two", delta: "Found a match." });
+      live({ type: "text-end", id: "two" });
+      live({ type: "tool-input-available", toolName: "check", toolCallId: "check-2", input: {} });
+      live({ type: "tool-output-available", toolCallId: "check-2", output: { ok: true } });
+      live({ type: "finish-step" });
+      const committed = { ...first, parts: [...(assistants(chat)[0]?.parts ?? [])] };
+      live({ type: "start-step" });
+      live({ type: "text-start", id: "three" });
+      live({ type: "text-delta", id: "three", delta: "Draft" });
+      if (mode === "ignored") {
+        client.emitMessage({ type: "cf_agent_use_chat_response", id: "original", done: true, error: true, body: "Lost" });
+      }
+      if (mode === "new snapshot") {
+        client.emitMessage({ type: "cf_agent_chat_messages", messages: [question, committed] });
+      }
+      if (read) {
+        read([question, first]);
+        await settle();
+      }
+      const expected = ["Starting.", "Found a match.", ...(mode === "new snapshot" ? [] : ["Draft"]), "Done."];
+      function checkReply() {
+        expect(assistants(chat).map(texts)).toEqual([expected]);
+        expect(assistants(chat)[0]?.parts).toContainEqual(expect.objectContaining({
+          toolCallId: "check-2", state: "output-available", output: { ok: true },
+        }));
+      }
+      continueReply(client, "next", first.id, "Done.");
+      checkReply();
+      finish(client, "next");
+      checkReply();
+    } finally {
+      vi.unstubAllGlobals();
+      unmount();
+    }
+  });
+
+  it("continues from live text written since the snapshot after an ignored end", async () => {
+    const { chat, client, unmount } = mountChat({
+      initialMessages: [committedReply()], resyncOnReconnect: false, onTerminalError: () => "ignore",
+    });
+    continueReply(client, "middle", "a-reply", " Live.");
+    client.emit("close", new CloseEvent("close"));
+    await openAndProbe(client);
+    client.emitMessage({ type: "cf_agent_chat_messages", messages: [committedReply()] });
+    client.emitMessage({ type: "cf_agent_stream_resuming", id: "middle" });
+    respond(client, "middle", { type: "start" }, { messageId: "a-reply", replay: true });
+    endReplay(client, "middle");
+    respond(client, "middle", { type: "text-start", id: "more" });
+    respond(client, "middle", { type: "text-delta", id: "more", delta: " More." });
+    client.emitMessage({ type: "cf_agent_use_chat_response", id: "middle", done: true, error: true, body: "Lost" });
+    continueReply(client, "last", "a-reply", " End.");
+    const expected = "Starting. Live. More. End.";
+    expect(texts(assistants(chat)[0]).join("")).toBe(expected);
+    client.emitMessage({ type: "cf_agent_chat_messages", messages: [assistantMessage(expected, "a-reply")] });
+    finish(client, "last");
+    expect(texts(assistants(chat)[0]).join("")).toBe(expected);
+    unmount();
+  });
+
+  it("keeps a reply updated over the socket while a history read is in flight", async () => {
+    const read = holdHistoryRead();
+    const { chat, client, unmount } = mountChat({ initialMessages: [committedReply()] });
+    try {
+      continueReply(client, "original", "a-reply", " Draft.");
+      client.emit("close", new CloseEvent("close"));
+      await openAndProbe(client);
+      client.emitMessage({ type: "cf_agent_stream_resuming", id: "original" });
+      client.emitMessage({ type: "cf_agent_message_updated", message: assistantMessage("Verified.", "a-reply") });
+      read([committedReply()]);
+      await settle();
+      continueReply(client, "next", "a-reply", " Done.");
+      finish(client, "next");
+      expect(assistants(chat).map(texts)).toEqual([["Verified.", " Done."]]);
+    } finally {
+      vi.unstubAllGlobals();
+      unmount();
+    }
+  });
+
   it("keeps two recovering replies separate when the newer one restarts first", async () => {
     const { chat, client, unmount } = mountChat({
       initialMessages: [assistantMessage("A", "a"), assistantMessage("B", "b")], resyncOnReconnect: false,
