@@ -2295,6 +2295,106 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
 
   const userTurn = (chat: ReturnType<typeof useAgentChat>) => chat.chat.messages.filter((m) => m.role === "user");
 
+  function continueReply(client: MockClientLike, id: string, messageId: string, text: string) {
+    const target = { messageId, continuation: true };
+    respond(client, id, { type: "start" }, target);
+    respond(client, id, { type: "text-start", id: "more" }, target);
+    respond(client, id, { type: "text-delta", id: "more", delta: text }, target);
+    respond(client, id, { type: "text-end", id: "more" }, target);
+  }
+
+  it.each(["sender", "observer"].flatMap(role =>
+    ["withheld", "before retry", "after retry"].map(end => ({ role, end })),
+  ))("continues the stored reply for the $role with the old end $end", async ({ role, end }) => {
+    const { chat, client, unmount } = mountChat({
+      initialMessages: role === "sender" ? [] : [userMessage("Prepare a brief")],
+      resyncOnReconnect: false, onTerminalError: () => "ignore",
+    });
+    const id = role === "sender" ? await sendAndRequest(chat, client) : "original";
+    const original = { continuation: false };
+    respond(client, id, { type: "start", messageId: "a-reply" }, original);
+    respond(client, id, { type: "text-start", id: "t" }, original);
+    respond(client, id, { type: "text-delta", id: "t", delta: "Starting." }, original);
+    respond(client, id, { type: "text-end", id: "t" }, original);
+    respond(client, id, { type: "text-start", id: "draft" }, original);
+    respond(client, id, { type: "text-delta", id: "draft", delta: "Interrupted draft." }, original);
+    await settle();
+    const question = userTurn(chat);
+    client.emit("close", new CloseEvent("close"));
+    await settle();
+    await openAndProbe(client);
+    const snapshot = { type: "cf_agent_chat_messages", messages: [...question, committedReply()] };
+    // The server went back to the last completed step while the socket was away.
+    client.emitMessage(snapshot);
+    client.emitMessage({ type: "cf_agent_stream_resuming", id });
+    await settle();
+    expect(texts(assistants(chat)[0])).toEqual(["Starting.", "Interrupted draft."]);
+    client.emitMessage({ type: "cf_agent_chat_recovering", id, recovering: true });
+    const terminal = { type: "cf_agent_use_chat_response", id, done: true, error: true, body: "Interrupted" };
+    if (end === "before retry") client.emitMessage(terminal);
+    continueReply(client, "retry", "a-reply", "OK");
+    if (end === "after retry") client.emitMessage(terminal);
+    finish(client, "retry");
+    await settle();
+    expect(assistants(chat).map(texts)).toEqual([["Starting.", "OK"]]);
+    expect(partTypes(assistants(chat)[0])).toContain("tool-research");
+    expect(chat.chat.status).toBe("ready");
+    unmount();
+  });
+
+  it("keeps live text on a same-stream resume and rolls back only the interrupted continuation", async () => {
+    const { chat, client, unmount } = mountChat({ initialMessages: [committedReply()], resyncOnReconnect: false });
+    const snapshot = { type: "cf_agent_chat_messages", messages: [committedReply()] };
+    continueReply(client, "first", "a-reply", " Live.");
+    client.emit("close", new CloseEvent("close"));
+    await openAndProbe(client);
+    client.emitMessage({ type: "cf_agent_stream_resuming", id: "first" });
+    client.emitMessage(snapshot);
+    respond(client, "first", { type: "start" }, { messageId: "a-reply", replay: true });
+    endReplay(client, "first");
+    client.emitMessage(snapshot);
+    expect(texts(assistants(chat)[0])).toEqual(["Starting.", " Live."]);
+    finish(client, "first");
+    continueReply(client, "second", "a-reply", " Cut off.");
+    expect(texts(assistants(chat)[0])).toEqual(["Starting.", " Live.", " Cut off."]);
+    client.emit("close", new CloseEvent("close"));
+    await settle();
+    await openAndProbe(client);
+    client.emitMessage({ type: "cf_agent_stream_resuming", id: "second" });
+    client.emitMessage(snapshot);
+    client.emitMessage({ ...snapshot, messages: [assistantMessage("Starting. Live.", "a-reply")] });
+    continueReply(client, "retry", "a-reply", " Replacement is longer.");
+    finish(client, "retry");
+    expect(assistants(chat).map(texts)).toEqual([["Starting. Live.", " Replacement is longer."]]);
+    unmount();
+  });
+
+  it("keeps two recovering replies separate when the newer one restarts first", async () => {
+    const { chat, client, unmount } = mountChat({
+      initialMessages: [assistantMessage("A", "a"), assistantMessage("B", "b")], resyncOnReconnect: false,
+      // Both partials remain visible until their respective continuations start.
+      mergeMessages: (shown) => shown,
+    });
+    for (const id of ["a", "b"]) {
+      continueReply(client, id, id, " stale");
+      client.emit("close", new CloseEvent("close"));
+      await settle();
+      await openAndProbe(client);
+      client.emitMessage({ type: "cf_agent_stream_resuming", id });
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [assistantMessage("A", "a"), assistantMessage("B", "b")] });
+      client.emitMessage({ type: "cf_agent_chat_recovering", id, recovering: true });
+      await settle();
+    }
+    expect(assistants(chat).map(texts)).toEqual([["A", " stale"], ["B", " stale"]]);
+    continueReply(client, "retry-b", "b", " second");
+    finish(client, "retry-b");
+    expect(assistants(chat).map(texts)).toEqual([["A", " stale"], ["B", " second"]]);
+    continueReply(client, "retry-a", "a", " first");
+    finish(client, "retry-a");
+    expect(assistants(chat).map(texts)).toEqual([["A", " first"], ["B", " second"]]);
+    unmount();
+  });
+
   it("keeps text a replay drew before a second drop cut it short", async () => {
     const { chat, client, unmount } = mountChat({
       onError: () => {},
