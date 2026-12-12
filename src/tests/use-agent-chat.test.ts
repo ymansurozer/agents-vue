@@ -2204,7 +2204,7 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
   });
 
   it("clears a socket-closed error once the turn is live again", async () => {
-    const { chat, client, unmount } = mountChat({ onError: () => {}, resume: false });
+    const { chat, client, unmount } = mountChat({ initialMessages: [], resume: false, resyncOnReconnect: false, onError: () => {} });
 
     client.emit("open", new Event("open"));
     void chat.chat.sendMessage({ text: "Prepare a brief" });
@@ -2223,6 +2223,7 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
 
     client.emit("open", new Event("open"));
     client.emitMessage({ type: "cf_agent_stream_resuming", id: "rerun" });
+    client.emitMessage({ type: "cf_agent_chat_messages", messages: [committedReply()] });
     endReplay(client, "rerun");
     respond(client, "rerun", { type: "start" }, { seq: 0 });
     respond(client, "rerun", { type: "text-start", id: "t2" }, { seq: 1 });
