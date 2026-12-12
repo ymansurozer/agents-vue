@@ -1,6 +1,14 @@
 # Changelog
 
 
+## v0.7.1
+
+[compare changes](https://github.com/ymansurozer/agents-vue/compare/v0.7.0...v0.7.1)
+
+### 🩹 Fixes
+
+- **chat:** Use the stored prefix when a new request continues an interrupted reply ([#7](https://github.com/ymansurozer/agents-vue/pull/7))
+
 ## v0.7.0
 
 [compare changes](https://github.com/ymansurozer/agents-vue/compare/v0.6.0...v0.7.0)
