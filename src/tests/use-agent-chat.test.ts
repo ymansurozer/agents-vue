@@ -2000,6 +2000,355 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
   const texts = (message: UIMessage | undefined) =>
     message?.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])) ?? [];
 
+  describe("observed reply at stream end", () => {
+    const stored: UIMessage = {
+      ...assistantMessage("Answer"),
+      parts: [{ type: "text", text: "Answer", state: "done" }, { type: "custom", kind: "provider.trace" }],
+      metadata: { revision: 2 },
+    };
+
+    function draw(client: MockClientLike, id = "turn", replay = false) {
+      const flags = { continuation: false, replay };
+      respond(client, id, { type: "start", messageId: stored.id }, { ...flags, seq: 0 });
+      respond(client, id, { type: "text-start", id: "t" }, { ...flags, seq: 1 });
+      respond(client, id, { type: "text-delta", id: "t", delta: "Answer" }, { ...flags, seq: 2 });
+      if (replay) endReplay(client, id);
+    }
+
+    function storeReply(client: MockClientLike, source: string) {
+      client.emitMessage(source === "list"
+        ? { type: "cf_agent_chat_messages", messages: [stored] }
+        : { type: "cf_agent_message_updated", message: stored });
+    }
+
+    function end(client: MockClientLike, id = "turn", error = false) {
+      client.emitMessage({ type: "cf_agent_use_chat_response", id, done: true, error, body: error ? "lost" : "" });
+    }
+
+    for (const source of ["list", "update"]) {
+      it(`keeps the ${source} between the final chunk and done`, () => {
+        const { client, chat, unmount } = mountChat();
+        draw(client);
+        respond(client, "turn", { type: "finish" });
+        storeReply(client, source);
+        client.emitMessage({ type: "cf_agent_message_updated", message: userMessage("unrelated") });
+        end(client);
+        expect(chat.chat.messages).toEqual([stored]);
+        unmount();
+      });
+
+      it(`keeps progress drawn after an earlier ${source}`, () => {
+        const { client, chat, unmount } = mountChat();
+        draw(client);
+        storeReply(client, source);
+        respond(client, "turn", { type: "text-delta", id: "t", delta: " more" });
+        end(client);
+        expect(texts(chat.chat.messages.at(-1)).join("")).toBe("Answer more");
+        unmount();
+      });
+
+      it(`accepts a ${source} after done`, () => {
+        const { client, chat, unmount } = mountChat();
+        draw(client);
+        end(client);
+        storeReply(client, source);
+        expect(chat.chat.messages).toEqual([stored]);
+        unmount();
+      });
+    }
+
+    for (const source of ["queue", "update"]) {
+      it.each(["normal", "error", "ignored"])(
+        `keeps a continuation beyond an older ${source} through the %s end`,
+        outcome => {
+          const question = userMessage("Question");
+          const original = assistantMessage("Answer");
+          const { client, chat, unmount } = mountChat({
+            initialMessages: [question, original],
+            onTerminalError: () => outcome === "ignored" ? "ignore" : "fail",
+          });
+          const text = () => texts(chat.chat.messages.find(message => message.id === original.id)).join("");
+          continueReply(client, "turn", original.id, " more");
+          if (outcome === "normal") respond(client, "turn", { type: "finish" });
+          expect(text()).toBe("Answer more");
+          client.emitMessage(source === "queue"
+            ? {
+                type: "cf_agent_chat_messages",
+                messages: [question, original, userMessage("Next", "u2")],
+                queuedMessageIds: ["u2"],
+              }
+            : { type: "cf_agent_message_updated", message: original });
+          end(client, "turn", outcome !== "normal");
+          expect(text()).toBe("Answer more");
+          if (outcome === "ignored") {
+            continueReply(client, "retry", original.id, " again");
+            end(client, "retry");
+            expect(text()).toBe("Answer more again");
+          }
+          unmount();
+        },
+      );
+    }
+
+    it.each(["list", "update"])("leaves divergent text as displayed when a late %s precedes done", source => {
+      const { client, chat, unmount } = mountChat();
+      draw(client);
+      const other = assistantMessage("Draft!");
+      client.emitMessage(source === "list"
+        ? { type: "cf_agent_chat_messages", messages: [other] }
+        : { type: "cf_agent_message_updated", message: other });
+      const shown = source === "list" ? "Answer" : "Draft!";
+      expect(texts(chat.chat.messages.at(-1))).toEqual([shown]);
+      end(client);
+      expect(texts(chat.chat.messages.at(-1))).toEqual([shown]);
+      unmount();
+    });
+
+    it.each(["input-available", "output-error"])("keeps a tool result over a late %s", state => {
+      const { client, chat, unmount } = mountChat();
+      const tool = { toolCallId: "c", input: {} };
+      respond(client, "turn", { type: "start", messageId: "a1" }, { continuation: false });
+      respond(client, "turn", { type: "tool-input-available", ...tool, toolName: "read" });
+      respond(client, "turn", { type: "tool-output-available", toolCallId: "c", output: "done" });
+      client.emitMessage({
+        type: "cf_agent_chat_messages",
+        messages: [{ id: "a1", role: "assistant", parts: [{ type: "tool-read", ...tool, state }] }],
+      });
+      end(client);
+      expect(chat.chat.messages.at(-1)?.parts[0]).toMatchObject({ state: "output-available", output: "done" });
+      unmount();
+    });
+
+    it("takes a stored tool result that advances a streamed call", () => {
+      const { client, chat, unmount } = mountChat();
+      const tool = { toolCallId: "c", input: {} };
+      respond(client, "turn", { type: "start", messageId: "a1" }, { continuation: false });
+      respond(client, "turn", { type: "tool-input-available", ...tool, toolName: "read" });
+      const result = { type: "tool-read", ...tool, state: "output-available", output: "done" };
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [{ id: "a1", role: "assistant", parts: [result] }] });
+      end(client);
+      expect(chat.chat.messages.at(-1)?.parts).toEqual([result]);
+      unmount();
+    });
+
+    for (const source of ["queue", "update"]) {
+      it.each(["normal", "error"])(`retains a status change across an older ${source} and %s end`, outcome => {
+        const original: UIMessage = {
+          ...assistantMessage("Answer"),
+          parts: [{ type: "text", text: "Answer" }, { type: "data-status", id: "s", data: "running" }],
+        };
+        const before = structuredClone(original);
+        const { client, chat, unmount } = mountChat({ initialMessages: [original] });
+        const target = { messageId: original.id };
+        respond(client, "turn", { type: "start" }, target);
+        respond(client, "turn", { type: "data-status", id: "s", data: "done" }, target);
+        if (outcome === "normal") respond(client, "turn", { type: "finish" }, target);
+        expect(chat.chat.messages[0]?.parts.at(-1)).toMatchObject({ data: "done" });
+        client.emitMessage(source === "queue"
+          ? { type: "cf_agent_chat_messages", messages: [before, userMessage("Next", "u2")], queuedMessageIds: ["u2"] }
+          : { type: "cf_agent_message_updated", message: before });
+        end(client, "turn", outcome === "error");
+        expect(chat.chat.messages[0]?.parts.at(-1)).toMatchObject({ data: "done" });
+        unmount();
+      });
+    }
+
+    it.each([
+      { name: "reasoning", chunks: [
+        { type: "reasoning-start", id: "r" },
+        { type: "reasoning-delta", id: "r", delta: "Checking" },
+        { type: "reasoning-end", id: "r" },
+      ] },
+      { name: "source", chunks: [{ type: "source-url", sourceId: "s", url: "https://example.com" }] },
+      { name: "keyed progress", chunks: [{ type: "data-progress", id: "p", data: { done: 2 } }] },
+    ])("keeps a continuation that adds only $name before a queue snapshot", ({ name, chunks }) => {
+      const original = assistantMessage("Answer");
+      if (name === "keyed progress") original.parts.push({ type: "data-progress", id: "p", data: { done: 1 } });
+      const stale = structuredClone(original);
+      const { client, chat, unmount } = mountChat({ initialMessages: [original] });
+      for (const chunk of [{ type: "start" }, { type: "start-step" }, ...chunks, { type: "finish" }]) {
+        respond(client, "turn", chunk, { messageId: original.id });
+      }
+      const drawn = JSON.stringify(chat.chat.messages[0]?.parts);
+      expect(drawn).not.toEqual(JSON.stringify(stale.parts));
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [stale, userMessage("Next", "u2")], queuedMessageIds: ["u2"] });
+      end(client);
+      expect(JSON.stringify(chat.chat.messages[0]?.parts)).toBe(drawn);
+      unmount();
+    });
+
+    // A revision on the stored row distinguishes taking the server copy from keeping the stream.
+    function accepts(drawn: unknown[], stored: unknown[]) {
+      const { client, chat, unmount } = mountChat();
+      const send = (parts: unknown[], revision: number) => client.emitMessage({
+        type: "cf_agent_chat_messages", messages: [{ id: "reply", role: "assistant", parts, metadata: { revision } }],
+      });
+      send(drawn, 1);
+      respond(client, "turn", { type: "start" }, { messageId: "reply" });
+      respond(client, "turn", { type: "finish" }, { messageId: "reply" });
+      send(stored, 2);
+      end(client);
+      const accepted = JSON.stringify(chat.chat.messages[0]?.metadata) === JSON.stringify({ revision: 2 });
+      unmount();
+      return accepted;
+    }
+
+    it("requires each tool call and data key to survive", () => {
+      const call = { type: "tool-read", state: "input-available", toolCallId: "one", input: {} };
+      const data = { type: "data-count", id: "count", data: 2 };
+      expect(accepts([call], [])).toBe(false);
+      expect(accepts([data], [])).toBe(false);
+      expect(accepts([call, data], [data, call])).toBe(false);
+      expect(accepts([data], [{ ...data, id: "other" }, data])).toBe(true);
+    });
+
+    it("only accepts forward tool state pairs and matching terminal outcomes", () => {
+      const states = ["input-streaming", "input-available", "approval-requested", "approval-responded",
+        "output-available", "output-denied", "output-error"];
+      const call = (state: string) => ({ type: "tool-read", toolCallId: "c", input: {}, state });
+      for (const [i, before] of states.entries()) {
+        for (const [j, after] of states.entries()) {
+          expect(accepts([call(before)], [call(after)]), before + " to " + after).toBe(i === j || (i < 4 && i < j));
+        }
+      }
+    });
+
+    it("only advances a preliminary output to a final one", () => {
+      const output = { type: "tool-read", toolCallId: "c", state: "output-available", output: "done" };
+      const preview = { ...output, preliminary: true };
+      expect(accepts([output], [preview])).toBe(false);
+      expect(accepts([preview], [output])).toBe(true);
+    });
+
+    it("advances an approval without changing or losing its decision", () => {
+      const request = { type: "tool-read", toolCallId: "c", state: "approval-requested", approval: { id: "p" } };
+      const answer = { ...request, state: "approval-responded", approval: { id: "p", approved: true } };
+      const output = { ...answer, state: "output-available", output: "done" };
+      expect(accepts([request], [answer])).toBe(true);
+      expect(accepts([answer], [output])).toBe(true);
+      expect(accepts([answer], [{ ...output, approval: { id: "p", approved: false } }])).toBe(false);
+      expect(accepts([answer], [{ ...output, approval: undefined }])).toBe(false);
+    });
+
+    it("accepts split and merged text and extra stored parts in order", () => {
+      const text = (text: string) => ({ type: "text", text });
+      const extra = { type: "custom", kind: "vendor.trace" };
+      const step = { type: "step-start" };
+      expect(accepts([text("ab")], [text("a"), extra, text("b")])).toBe(true);
+      expect(accepts([text("a"), step, text("b")], [text("abc")])).toBe(true);
+      expect(accepts([text("a"), extra, text("b")], [extra, text("ab")])).toBe(false);
+      expect(accepts([extra, extra], [extra])).toBe(false);
+    });
+
+    it("requires a reasoning prefix", () => {
+      const thought = (text: string) => ({ type: "reasoning", text });
+      expect(accepts([thought("abc")], [thought("abcd")])).toBe(true);
+      expect(accepts([thought("abc")], [thought("ab")])).toBe(false);
+      expect(accepts([thought("abc")], [thought("xyz")])).toBe(false);
+    });
+
+    it.each(["source-url", "source-document", "file", "custom", "reasoning-file", "future-kind", "tool-future"])(
+      "compares every field of %s, including nested values",
+      type => {
+        const part = { type, providerMetadata: { vendor: { keys: [1, 2], value: true } } };
+        expect(accepts([part], [])).toBe(false);
+        expect(accepts([part], [{ type, providerMetadata: { vendor: { value: true, keys: [1, 2] } } }])).toBe(true);
+        expect(accepts([part], [{ type, providerMetadata: { vendor: { value: true, keys: [2, 1] } } }])).toBe(false);
+      },
+    );
+
+    it("compares unkeyed data structurally", () => {
+      const part = { type: "data-state", data: { count: 1, ready: true } };
+      expect(accepts([part], [{ type: part.type, data: { ready: true, count: 1 } }])).toBe(true);
+      expect(accepts([part], [])).toBe(false);
+    });
+
+    it("keeps the stored reply across a duplicate replay chunk", () => {
+      const { client, chat, unmount } = mountChat();
+      draw(client, "turn", true);
+      storeReply(client, "list");
+      respond(client, "turn", { type: "text-delta", id: "t", delta: "Answer" }, { replay: true, seq: 2 });
+      end(client);
+      expect(chat.chat.messages).toEqual([stored]);
+      unmount();
+    });
+
+    it("does not restore a saved reply removed by a later list", () => {
+      const { client, chat, unmount } = mountChat();
+      draw(client);
+      storeReply(client, "list");
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [] });
+      end(client);
+      expect(chat.chat.messages).toEqual([]);
+      unmount();
+    });
+
+    it("keeps the stored reply on an ignored error", () => {
+      const { client, chat, unmount } = mountChat({ onTerminalError: () => "ignore" });
+      draw(client);
+      storeReply(client, "list");
+      end(client, "turn", true);
+      expect(chat.chat.messages).toEqual([stored]);
+      expect(chat.chat.error).toBeUndefined();
+      unmount();
+    });
+
+    it("leaves an originating reader in charge of its own stream", async () => {
+      const { client, chat, unmount } = mountChat();
+      const id = await sendAndRequest(chat, client);
+      draw(client, id);
+      await settle();
+      storeReply(client, "list");
+      respond(client, id, { type: "text-delta", id: "t", delta: " more" }, { continuation: false });
+      end(client, id);
+      await settle();
+      expect(texts(chat.chat.messages.at(-1))).toEqual(["Answer more"]);
+      unmount();
+    });
+
+    it("streams custom and reasoning file parts without a snapshot", () => {
+      const { client, chat, unmount } = mountChat();
+      const providerMetadata = { vendor: { signature: "abc" } };
+      const parts = [
+        { type: "custom", kind: "vendor.trace", providerMetadata },
+        { type: "reasoning-file", mediaType: "image/png", url: "data:image/png;base64,IA==", providerMetadata },
+      ];
+      respond(client, "turn", { type: "start", messageId: "a1" }, { continuation: false });
+      for (const part of parts) respond(client, "turn", part);
+      expect(chat.chat.messages.at(-1)?.parts).toEqual(parts);
+      end(client);
+      expect(chat.chat.messages.at(-1)?.parts).toEqual(parts);
+      unmount();
+    });
+
+    it("carries a streamed approval response through the tool result", () => {
+      const { client, chat, unmount } = mountChat();
+      respond(client, "turn", { type: "start", messageId: "a1" }, { continuation: false });
+      respond(client, "turn", { type: "tool-input-available", toolName: "read", toolCallId: "c", input: {} });
+      respond(client, "turn", { type: "tool-approval-request", toolCallId: "c", approvalId: "p" });
+      respond(client, "turn", { type: "tool-approval-response", approvalId: "p", approved: true, reason: "ok" });
+      const approval = { id: "p", approved: true, reason: "ok" };
+      expect(chat.chat.messages.at(-1)?.parts[0]).toMatchObject({ state: "approval-responded", approval });
+      respond(client, "turn", { type: "tool-output-available", toolCallId: "c", output: "done" });
+      end(client);
+      expect(chat.chat.messages.at(-1)?.parts[0]).toMatchObject({ state: "output-available", approval });
+      unmount();
+    });
+
+    it("resets just the current step including its text", () => {
+      const { client, chat, unmount } = mountChat();
+      draw(client);
+      respond(client, "turn", { type: "text-end", id: "t" });
+      respond(client, "turn", { type: "start-step" });
+      respond(client, "turn", { type: "text-start", id: "draft" });
+      respond(client, "turn", { type: "text-delta", id: "draft", delta: "draft" });
+      respond(client, "turn", { type: "reset-step" });
+      end(client);
+      expect(partTypes(chat.chat.messages.at(-1))).toEqual(["text", "step-start"]);
+      unmount();
+    });
+  });
+
   /** The re-run's opening replay (its `start` and first step), then its first live step. */
   function rerunUpToALiveCheck(client: MockClientLike, id: string) {
     respond(client, id, { type: "start" }, { replay: true, seq: 0 });

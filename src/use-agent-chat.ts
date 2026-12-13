@@ -33,11 +33,12 @@
 import type { Chat } from "@ai-sdk/vue";
 import { ResumableChat, type LostRequest } from "./resumable-chat";
 import type { StreamChunkData } from "agents/chat";
-import { StreamAccumulator } from "./stream-accumulator";
+import { StreamAccumulator } from "./observed-stream";
 import { WebSocketChatTransport, type AgentConnection } from "agents/chat/transport";
 import { AgentClient, type AgentClientOptions, type AgentConnectionError } from "agents/client";
 import {
   getToolName,
+  isDataUIPart,
   isToolUIPart,
   type ChatStatus,
   type ChatTransport,
@@ -396,6 +397,67 @@ function holdsAllWorkOf(copy: UIMessage, other: UIMessage): boolean {
   return [...workKeysOf(other)].every((key) => held.has(key));
 }
 
+// Compare JSON values, including fields nested in provider metadata, independently of object key order.
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!isRecord(left) || !isRecord(right) || Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  return [...keys].every(key => sameValue(left[key], right[key]));
+}
+
+type ReplyPart = UIMessage["parts"][number];
+
+function coversPart(next: ReplyPart, part: ReplyPart): boolean {
+  if (part.type !== next.type) return false;
+  if (part.type === "reasoning" && next.type === "reasoning") return next.text.startsWith(part.text);
+  if (isToolUIPart(part) && isToolUIPart(next)) {
+    if (!part.toolCallId || !part.state || !next.state) return sameValue(part, next);
+    if (next.toolCallId !== part.toolCallId) return false;
+    if (part.approval?.approved != null && part.approval.approved !== next.approval?.approved) return false;
+    if (part.state === "output-available" && next.state === "output-available") {
+      return !!part.preliminary || !next.preliminary;
+    }
+    if (part.state === next.state) return true;
+    const stages = ["input-streaming", "input-available", "approval-requested", "approval-responded"];
+    return stages.includes(part.state) &&
+      (["output-available", "output-error", "output-denied"].includes(next.state) || stages.indexOf(next.state) > stages.indexOf(part.state));
+  }
+  if (isDataUIPart(part) && isDataUIPart(next)) return part.id === next.id && sameValue(part.data, next.data);
+  return sameValue(part, next);
+}
+
+// A queue broadcast can arrive last while still holding the reply from before a continuation.
+// Consume stored parts in order. Only text can span parts or share one when storage re-splits it.
+function coversStream(copy: UIMessage, drawn: UIMessage): boolean {
+  let index = 0;
+  let offset = 0;
+  for (const part of drawn.parts) {
+    if (part.type === "step-start") continue;
+    let remaining = part.type === "text" ? part.text : "";
+    let matched = false;
+    while (index < copy.parts.length) {
+      const next = copy.parts[index]!;
+      if (part.type === "text" && next.type === "text") {
+        const available = next.text.slice(offset);
+        if (available.startsWith(remaining)) {
+          offset += remaining.length;
+          matched = true;
+          if (offset < next.text.length) break;
+        } else if (remaining.startsWith(available)) {
+          remaining = remaining.slice(available.length);
+        }
+      } else {
+        matched = coversPart(next, part);
+      }
+      index++;
+      offset = 0;
+      if (matched) break;
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
 function preserveActiveStreamMessages<ChatMessage extends UIMessage>(
   currentMessages: ChatMessage[],
   incomingMessages: ChatMessage[],
@@ -513,7 +575,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   // and ACKing both replays the chunk buffer twice → duplicated assistant text.
   // ACK each at most once per socket; reset on close/dispose. Matches upstream 0.8.5.
   const fallbackAckedResumeRequestIds = new Set<string>();
-  let observed: { streamId: string; accumulator: StreamAccumulator } | null = null;
+  let observed: { streamId: string; accumulator: StreamAccumulator; stored?: ChatMessage | null } | null = null;
   /** The stream whose chunks this client received last, until its terminal frame. */
   let drawingStreamId: string | null = null;
   let interruptedReply: { messageId: string; questionId?: string } | undefined;
@@ -1138,6 +1200,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
     const { accumulator } = observed;
     if (chunkData && !alreadyApplied) {
+      observed.stored = undefined;
       if (!data.replay) invalidateSnapshot(id);
       accumulator.applyChunk(chunkData.type === "start" && data.continuation && data.messageId
         ? { ...chunkData, messageId: data.messageId }
@@ -1154,10 +1217,15 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       }
     }
     const publish = Boolean(ended || data.replayComplete || (chunkData && !alreadyApplied && !data.replay));
-    if (publish) {
+    // A server can commit the full reply before sending the empty terminal frame.
+    // The streamed projection may lack fields that exist only in that stored reply.
+    const { stored } = observed;
+    if (ended && stored !== undefined) {
+      if (stored) chat.messages = chat.messages.map(message => message.id === stored.id ? stored : message);
+    } else if (publish) {
       const existing = chat.messages.find((message) => message.id === accumulator.messageId);
       // A snapshot can have advanced past the accumulator while a replay was in flight.
-      if (data.replayComplete || !existing || textOf(accumulator.parts).startsWith(textOf(existing.parts))) {
+      if (data.replayComplete || chunkData?.type === "reset-step" || !existing || textOf(accumulator.parts).startsWith(textOf(existing.parts))) {
         chat.messages = accumulator.mergeInto(chat.messages) as ChatMessage[];
       }
     }
@@ -1381,6 +1449,16 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           const current = waiting.size ? chat.messages.filter((message) => !waiting.has(message.id)) : chat.messages;
           const preserved = connect ? current.filter((message) => buffered.has(message.id)) : [];
           buffered.clear();
+          if (observed) {
+            const { messageId } = observed.accumulator;
+            // A list can also remove a previously stored reply. A live-only reply still has no snapshot.
+            const copy = stored.find(message => message.id === messageId);
+            if (copy) {
+              observed.stored = coversStream(copy, observed.accumulator.toMessage()) ? copy : undefined;
+            } else if (observed.stored) {
+              observed.stored = null;
+            }
+          }
           if (reconnect) {
             if (waiting.size) chat.messages = current;
             reconnect.snapshot = stored;
@@ -1411,6 +1489,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
             historyActivity?.add(data.message.id);
             if (reconnect?.snapshot) reconnect.snapshot = replaceUpdatedMessage(reconnect.snapshot, data.message);
             recoverySnapshots.delete(data.message.id);
+            if (observed?.accumulator.messageId === data.message.id) {
+              observed.stored = coversStream(data.message, observed.accumulator.toMessage()) ? data.message : undefined;
+            }
             chat.messages = replaceUpdatedMessage(chat.messages, data.message);
             holdThrough(data.message.id);
           }
