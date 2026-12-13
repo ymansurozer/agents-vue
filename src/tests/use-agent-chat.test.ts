@@ -2131,6 +2131,138 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
       unmount();
     });
 
+    for (const source of ["queue", "update"]) {
+      it.each(["normal", "error"])(`retains a status change across an older ${source} and %s end`, outcome => {
+        const original: UIMessage = {
+          ...assistantMessage("Answer"),
+          parts: [{ type: "text", text: "Answer" }, { type: "data-status", id: "s", data: "running" }],
+        };
+        const before = structuredClone(original);
+        const { client, chat, unmount } = mountChat({ initialMessages: [original] });
+        const target = { messageId: original.id };
+        respond(client, "turn", { type: "start" }, target);
+        respond(client, "turn", { type: "data-status", id: "s", data: "done" }, target);
+        if (outcome === "normal") respond(client, "turn", { type: "finish" }, target);
+        expect(chat.chat.messages[0]?.parts.at(-1)).toMatchObject({ data: "done" });
+        client.emitMessage(source === "queue"
+          ? { type: "cf_agent_chat_messages", messages: [before, userMessage("Next", "u2")], queuedMessageIds: ["u2"] }
+          : { type: "cf_agent_message_updated", message: before });
+        end(client, "turn", outcome === "error");
+        expect(chat.chat.messages[0]?.parts.at(-1)).toMatchObject({ data: "done" });
+        unmount();
+      });
+    }
+
+    it.each([
+      { name: "reasoning", chunks: [
+        { type: "reasoning-start", id: "r" },
+        { type: "reasoning-delta", id: "r", delta: "Checking" },
+        { type: "reasoning-end", id: "r" },
+      ] },
+      { name: "source", chunks: [{ type: "source-url", sourceId: "s", url: "https://example.com" }] },
+      { name: "keyed progress", chunks: [{ type: "data-progress", id: "p", data: { done: 2 } }] },
+    ])("keeps a continuation that adds only $name before a queue snapshot", ({ name, chunks }) => {
+      const original = assistantMessage("Answer");
+      if (name === "keyed progress") original.parts.push({ type: "data-progress", id: "p", data: { done: 1 } });
+      const stale = structuredClone(original);
+      const { client, chat, unmount } = mountChat({ initialMessages: [original] });
+      for (const chunk of [{ type: "start" }, { type: "start-step" }, ...chunks, { type: "finish" }]) {
+        respond(client, "turn", chunk, { messageId: original.id });
+      }
+      const drawn = JSON.stringify(chat.chat.messages[0]?.parts);
+      expect(drawn).not.toEqual(JSON.stringify(stale.parts));
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [stale, userMessage("Next", "u2")], queuedMessageIds: ["u2"] });
+      end(client);
+      expect(JSON.stringify(chat.chat.messages[0]?.parts)).toBe(drawn);
+      unmount();
+    });
+
+    // A revision on the stored row distinguishes taking the server copy from keeping the stream.
+    function accepts(drawn: unknown[], stored: unknown[]) {
+      const { client, chat, unmount } = mountChat();
+      const send = (parts: unknown[], revision: number) => client.emitMessage({
+        type: "cf_agent_chat_messages", messages: [{ id: "reply", role: "assistant", parts, metadata: { revision } }],
+      });
+      send(drawn, 1);
+      respond(client, "turn", { type: "start" }, { messageId: "reply" });
+      respond(client, "turn", { type: "finish" }, { messageId: "reply" });
+      send(stored, 2);
+      end(client);
+      const accepted = JSON.stringify(chat.chat.messages[0]?.metadata) === JSON.stringify({ revision: 2 });
+      unmount();
+      return accepted;
+    }
+
+    it("requires each tool call and data key to survive", () => {
+      const call = { type: "tool-read", state: "input-available", toolCallId: "one", input: {} };
+      const data = { type: "data-count", id: "count", data: 2 };
+      expect(accepts([call], [])).toBe(false);
+      expect(accepts([data], [])).toBe(false);
+      expect(accepts([call, data], [data, call])).toBe(false);
+      expect(accepts([data], [{ ...data, id: "other" }, data])).toBe(true);
+    });
+
+    it("only accepts forward tool state pairs and matching terminal outcomes", () => {
+      const states = ["input-streaming", "input-available", "approval-requested", "approval-responded",
+        "output-available", "output-denied", "output-error"];
+      const call = (state: string) => ({ type: "tool-read", toolCallId: "c", input: {}, state });
+      for (const [i, before] of states.entries()) {
+        for (const [j, after] of states.entries()) {
+          expect(accepts([call(before)], [call(after)]), before + " to " + after).toBe(i === j || (i < 4 && i < j));
+        }
+      }
+    });
+
+    it("only advances a preliminary output to a final one", () => {
+      const output = { type: "tool-read", toolCallId: "c", state: "output-available", output: "done" };
+      const preview = { ...output, preliminary: true };
+      expect(accepts([output], [preview])).toBe(false);
+      expect(accepts([preview], [output])).toBe(true);
+    });
+
+    it("advances an approval without changing or losing its decision", () => {
+      const request = { type: "tool-read", toolCallId: "c", state: "approval-requested", approval: { id: "p" } };
+      const answer = { ...request, state: "approval-responded", approval: { id: "p", approved: true } };
+      const output = { ...answer, state: "output-available", output: "done" };
+      expect(accepts([request], [answer])).toBe(true);
+      expect(accepts([answer], [output])).toBe(true);
+      expect(accepts([answer], [{ ...output, approval: { id: "p", approved: false } }])).toBe(false);
+      expect(accepts([answer], [{ ...output, approval: undefined }])).toBe(false);
+    });
+
+    it("accepts split and merged text and extra stored parts in order", () => {
+      const text = (text: string) => ({ type: "text", text });
+      const extra = { type: "custom", kind: "vendor.trace" };
+      const step = { type: "step-start" };
+      expect(accepts([text("ab")], [text("a"), extra, text("b")])).toBe(true);
+      expect(accepts([text("a"), step, text("b")], [text("abc")])).toBe(true);
+      expect(accepts([text("a"), extra, text("b")], [extra, text("ab")])).toBe(false);
+      expect(accepts([extra, extra], [extra])).toBe(false);
+    });
+
+    it("requires a reasoning prefix", () => {
+      const thought = (text: string) => ({ type: "reasoning", text });
+      expect(accepts([thought("abc")], [thought("abcd")])).toBe(true);
+      expect(accepts([thought("abc")], [thought("ab")])).toBe(false);
+      expect(accepts([thought("abc")], [thought("xyz")])).toBe(false);
+    });
+
+    it.each(["source-url", "source-document", "file", "custom", "reasoning-file", "future-kind", "tool-future"])(
+      "compares every field of %s, including nested values",
+      type => {
+        const part = { type, providerMetadata: { vendor: { keys: [1, 2], value: true } } };
+        expect(accepts([part], [])).toBe(false);
+        expect(accepts([part], [{ type, providerMetadata: { vendor: { value: true, keys: [1, 2] } } }])).toBe(true);
+        expect(accepts([part], [{ type, providerMetadata: { vendor: { value: true, keys: [2, 1] } } }])).toBe(false);
+      },
+    );
+
+    it("compares unkeyed data structurally", () => {
+      const part = { type: "data-state", data: { count: 1, ready: true } };
+      expect(accepts([part], [{ type: part.type, data: { ready: true, count: 1 } }])).toBe(true);
+      expect(accepts([part], [])).toBe(false);
+    });
+
     it("keeps the stored reply across a duplicate replay chunk", () => {
       const { client, chat, unmount } = mountChat();
       draw(client, "turn", true);

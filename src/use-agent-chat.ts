@@ -38,6 +38,7 @@ import { WebSocketChatTransport, type AgentConnection } from "agents/chat/transp
 import { AgentClient, type AgentClientOptions, type AgentConnectionError } from "agents/client";
 import {
   getToolName,
+  isDataUIPart,
   isToolUIPart,
   type ChatStatus,
   type ChatTransport,
@@ -396,22 +397,65 @@ function holdsAllWorkOf(copy: UIMessage, other: UIMessage): boolean {
   return [...workKeysOf(other)].every((key) => held.has(key));
 }
 
-// A queue broadcast can arrive last while still holding the reply from before a continuation.
-function coversStream(copy: UIMessage, drawn: UIMessage): boolean {
-  if (!textOf(copy.parts).startsWith(textOf(drawn.parts)) || !holdsAllWorkOf(copy, drawn)) return false;
-  const stages = ["input-streaming", "input-available", "approval-requested", "approval-responded"];
-  const calls = new Map(copy.parts.filter(isToolUIPart).map(part => [part.toolCallId, part]));
-  return drawn.parts.filter(isToolUIPart).every(part => {
-    const next = calls.get(part.toolCallId);
-    if (!next) return false;
+// Compare JSON values, including fields nested in provider metadata, independently of object key order.
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!isRecord(left) || !isRecord(right) || Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  return [...keys].every(key => sameValue(left[key], right[key]));
+}
+
+type ReplyPart = UIMessage["parts"][number];
+
+function coversPart(next: ReplyPart, part: ReplyPart): boolean {
+  if (part.type !== next.type) return false;
+  if (part.type === "reasoning" && next.type === "reasoning") return next.text.startsWith(part.text);
+  if (isToolUIPart(part) && isToolUIPart(next)) {
+    if (!part.toolCallId || !part.state || !next.state) return sameValue(part, next);
+    if (next.toolCallId !== part.toolCallId) return false;
     if (part.approval?.approved != null && part.approval.approved !== next.approval?.approved) return false;
     if (part.state === "output-available" && next.state === "output-available") {
       return !!part.preliminary || !next.preliminary;
     }
     if (part.state === next.state) return true;
+    const stages = ["input-streaming", "input-available", "approval-requested", "approval-responded"];
     return stages.includes(part.state) &&
-      (next.state.startsWith("output-") || stages.indexOf(next.state) > stages.indexOf(part.state));
-  });
+      (["output-available", "output-error", "output-denied"].includes(next.state) || stages.indexOf(next.state) > stages.indexOf(part.state));
+  }
+  if (isDataUIPart(part) && isDataUIPart(next)) return part.id === next.id && sameValue(part.data, next.data);
+  return sameValue(part, next);
+}
+
+// A queue broadcast can arrive last while still holding the reply from before a continuation.
+// Consume stored parts in order. Only text can span parts or share one when storage re-splits it.
+function coversStream(copy: UIMessage, drawn: UIMessage): boolean {
+  let index = 0;
+  let offset = 0;
+  for (const part of drawn.parts) {
+    if (part.type === "step-start") continue;
+    let remaining = part.type === "text" ? part.text : "";
+    let matched = false;
+    while (index < copy.parts.length) {
+      const next = copy.parts[index]!;
+      if (part.type === "text" && next.type === "text") {
+        const available = next.text.slice(offset);
+        if (available.startsWith(remaining)) {
+          offset += remaining.length;
+          matched = true;
+          if (offset < next.text.length) break;
+        } else if (remaining.startsWith(available)) {
+          remaining = remaining.slice(available.length);
+        }
+      } else {
+        matched = coversPart(next, part);
+      }
+      index++;
+      offset = 0;
+      if (matched) break;
+    }
+    if (!matched) return false;
+  }
+  return true;
 }
 
 function preserveActiveStreamMessages<ChatMessage extends UIMessage>(
