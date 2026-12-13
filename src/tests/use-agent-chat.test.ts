@@ -2057,6 +2057,80 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
       });
     }
 
+    for (const source of ["queue", "update"]) {
+      it.each(["normal", "error", "ignored"])(
+        `keeps a continuation beyond an older ${source} through the %s end`,
+        outcome => {
+          const question = userMessage("Question");
+          const original = assistantMessage("Answer");
+          const { client, chat, unmount } = mountChat({
+            initialMessages: [question, original],
+            onTerminalError: () => outcome === "ignored" ? "ignore" : "fail",
+          });
+          const text = () => texts(chat.chat.messages.find(message => message.id === original.id)).join("");
+          continueReply(client, "turn", original.id, " more");
+          if (outcome === "normal") respond(client, "turn", { type: "finish" });
+          expect(text()).toBe("Answer more");
+          client.emitMessage(source === "queue"
+            ? {
+                type: "cf_agent_chat_messages",
+                messages: [question, original, userMessage("Next", "u2")],
+                queuedMessageIds: ["u2"],
+              }
+            : { type: "cf_agent_message_updated", message: original });
+          end(client, "turn", outcome !== "normal");
+          expect(text()).toBe("Answer more");
+          if (outcome === "ignored") {
+            continueReply(client, "retry", original.id, " again");
+            end(client, "retry");
+            expect(text()).toBe("Answer more again");
+          }
+          unmount();
+        },
+      );
+    }
+
+    it.each(["list", "update"])("leaves divergent text as displayed when a late %s precedes done", source => {
+      const { client, chat, unmount } = mountChat();
+      draw(client);
+      const other = assistantMessage("Draft!");
+      client.emitMessage(source === "list"
+        ? { type: "cf_agent_chat_messages", messages: [other] }
+        : { type: "cf_agent_message_updated", message: other });
+      const shown = source === "list" ? "Answer" : "Draft!";
+      expect(texts(chat.chat.messages.at(-1))).toEqual([shown]);
+      end(client);
+      expect(texts(chat.chat.messages.at(-1))).toEqual([shown]);
+      unmount();
+    });
+
+    it.each(["input-available", "output-error"])("keeps a tool result over a late %s", state => {
+      const { client, chat, unmount } = mountChat();
+      const tool = { toolCallId: "c", input: {} };
+      respond(client, "turn", { type: "start", messageId: "a1" }, { continuation: false });
+      respond(client, "turn", { type: "tool-input-available", ...tool, toolName: "read" });
+      respond(client, "turn", { type: "tool-output-available", toolCallId: "c", output: "done" });
+      client.emitMessage({
+        type: "cf_agent_chat_messages",
+        messages: [{ id: "a1", role: "assistant", parts: [{ type: "tool-read", ...tool, state }] }],
+      });
+      end(client);
+      expect(chat.chat.messages.at(-1)?.parts[0]).toMatchObject({ state: "output-available", output: "done" });
+      unmount();
+    });
+
+    it("takes a stored tool result that advances a streamed call", () => {
+      const { client, chat, unmount } = mountChat();
+      const tool = { toolCallId: "c", input: {} };
+      respond(client, "turn", { type: "start", messageId: "a1" }, { continuation: false });
+      respond(client, "turn", { type: "tool-input-available", ...tool, toolName: "read" });
+      const result = { type: "tool-read", ...tool, state: "output-available", output: "done" };
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [{ id: "a1", role: "assistant", parts: [result] }] });
+      end(client);
+      expect(chat.chat.messages.at(-1)?.parts).toEqual([result]);
+      unmount();
+    });
+
     it("keeps the stored reply across a duplicate replay chunk", () => {
       const { client, chat, unmount } = mountChat();
       draw(client, "turn", true);

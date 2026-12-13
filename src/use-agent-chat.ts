@@ -396,6 +396,24 @@ function holdsAllWorkOf(copy: UIMessage, other: UIMessage): boolean {
   return [...workKeysOf(other)].every((key) => held.has(key));
 }
 
+// A queue broadcast can arrive last while still holding the reply from before a continuation.
+function coversStream(copy: UIMessage, drawn: UIMessage): boolean {
+  if (!textOf(copy.parts).startsWith(textOf(drawn.parts)) || !holdsAllWorkOf(copy, drawn)) return false;
+  const stages = ["input-streaming", "input-available", "approval-requested", "approval-responded"];
+  const calls = new Map(copy.parts.filter(isToolUIPart).map(part => [part.toolCallId, part]));
+  return drawn.parts.filter(isToolUIPart).every(part => {
+    const next = calls.get(part.toolCallId);
+    if (!next) return false;
+    if (part.approval?.approved != null && part.approval.approved !== next.approval?.approved) return false;
+    if (part.state === "output-available" && next.state === "output-available") {
+      return !!part.preliminary || !next.preliminary;
+    }
+    if (part.state === next.state) return true;
+    return stages.includes(part.state) &&
+      (next.state.startsWith("output-") || stages.indexOf(next.state) > stages.indexOf(part.state));
+  });
+}
+
 function preserveActiveStreamMessages<ChatMessage extends UIMessage>(
   currentMessages: ChatMessage[],
   incomingMessages: ChatMessage[],
@@ -1390,8 +1408,12 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           if (observed) {
             const { messageId } = observed.accumulator;
             // A list can also remove a previously stored reply. A live-only reply still has no snapshot.
-            observed.stored = stored.find(message => message.id === messageId)
-              ?? (observed.stored === undefined ? undefined : null);
+            const copy = stored.find(message => message.id === messageId);
+            if (copy) {
+              observed.stored = coversStream(copy, observed.accumulator.toMessage()) ? copy : undefined;
+            } else if (observed.stored) {
+              observed.stored = null;
+            }
           }
           if (reconnect) {
             if (waiting.size) chat.messages = current;
@@ -1420,10 +1442,12 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         // Single message update (e.g. tool result applied)
         case "cf_agent_message_updated":
           if (data.message) {
-            if (observed?.accumulator.messageId === data.message.id) observed.stored = data.message;
             historyActivity?.add(data.message.id);
             if (reconnect?.snapshot) reconnect.snapshot = replaceUpdatedMessage(reconnect.snapshot, data.message);
             recoverySnapshots.delete(data.message.id);
+            if (observed?.accumulator.messageId === data.message.id) {
+              observed.stored = coversStream(data.message, observed.accumulator.toMessage()) ? data.message : undefined;
+            }
             chat.messages = replaceUpdatedMessage(chat.messages, data.message);
             holdThrough(data.message.id);
           }
