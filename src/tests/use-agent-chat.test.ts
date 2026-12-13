@@ -2000,6 +2000,273 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
   const texts = (message: UIMessage | undefined) =>
     message?.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])) ?? [];
 
+  describe("competing copies of one reply", () => {
+    const complete = assistantMessage("Answer in full");
+    const cases = ["sender", "observer"].flatMap(role => ["covers", "behind", "absent"].map(storage => ({
+      role, storage, expected: storage === "covers" ? "Answer in full" : "Answer",
+    })));
+
+    async function partial(role: string, options: Partial<UseAgentChatOptions> = {}, tool = false) {
+      const { chat, client, unmount } = mountChat({
+        initialMessages: role === "sender" ? [] : [userMessage("Prepare a brief")],
+        resyncOnReconnect: false, onError: () => {}, ...options,
+      });
+      const id = role === "sender" ? await sendAndRequest(chat, client) : "observed";
+      const stream = (chunk: unknown, seq: number, replay = false) =>
+        respond(client, id, chunk, { continuation: false, seq, replay });
+      const start = (replay = false) => {
+        stream({ type: "start", messageId: complete.id }, 0, replay);
+        if (tool) {
+          stream({ type: "tool-input-start", toolName: "read", toolCallId: "call" }, 1, replay);
+          stream({ type: "tool-input-delta", toolCallId: "call", inputTextDelta: '{"page":' }, 2, replay);
+        } else {
+          stream({ type: "text-start", id: "text" }, 1, replay);
+          stream({ type: "text-delta", id: "text", delta: "Answer" }, 2, replay);
+        }
+      };
+      start();
+      await settle();
+      const questions = userTurn(chat);
+      const rows = (storage: string) => storage === "absent" ? questions
+        : [...questions, storage === "covers" ? complete : assistantMessage("Ans")];
+      function snapshot(storage: string) {
+        client.emitMessage({ type: "cf_agent_chat_messages", messages: rows(storage) });
+      }
+      const offer = () => client.emitMessage({ type: "cf_agent_stream_resuming", id });
+      async function drop() {
+        client.emit("close", new CloseEvent("close"));
+        await settle();
+        await openAndProbe(client);
+      }
+      async function restore(storage: string) {
+        await drop();
+        snapshot(storage);
+        offer();
+        await settle();
+      }
+      const shown = () => assistants(chat).map(m => texts(m).join(""));
+      async function end(error = false) {
+        client.emitMessage({
+          type: "cf_agent_use_chat_response", id, done: true, replay: true,
+          body: error ? "failed" : "", error, outcome: error ? "failed" : "completed", messageIds: questions.map(m => m.id),
+        });
+        await settle();
+      }
+      return { chat, client, id, questions, rows, unmount, stream, start, snapshot, offer, drop, restore, shown, end };
+    }
+
+    it.each(cases)("keeps a completed snapshot without chunks ($role, $storage)", async ({ role, storage, expected }) => {
+      const run = await partial(role);
+      await run.restore(storage);
+      expect(run.shown()).toEqual([expected]);
+      await run.end();
+      expect(run.shown()).toEqual([expected]);
+      expect(run.chat.chat.status).toBe("ready");
+      run.unmount();
+    });
+
+    it.each(cases)("holds a snapshot until a probe settles ($role, $storage)", async ({ role, storage, expected }) => {
+      const run = await partial(role);
+      await run.drop();
+      run.snapshot(storage);
+      expect(run.shown()).toEqual(["Answer"]);
+      run.offer();
+      await settle();
+      expect(run.shown()).toEqual([expected]);
+      run.unmount();
+    });
+
+    it.each(cases)("compares a reconnect history row ($role, $storage)", async ({ role, storage, expected }) => {
+      const read = holdHistoryRead();
+      const run = await partial(role, { resyncOnReconnect: true });
+      try {
+        await run.drop();
+        run.offer();
+        read(run.rows(storage));
+        await settle();
+        await run.end();
+        expect(run.shown()).toEqual([expected]);
+      } finally {
+        vi.unstubAllGlobals();
+        run.unmount();
+      }
+    });
+
+    for (const source of ["list", "update"]) {
+      it.each(cases)(`compares the ${source} during a live reply ($role, $storage)`, async ({ role, storage, expected }) => {
+        const run = await partial(role);
+        if (source === "update") {
+          clientUpdate(run.client, run.rows(storage).at(-1)!);
+        } else {
+          const queued = userMessage("Later", "queued");
+          run.client.emitMessage({
+            type: "cf_agent_chat_messages", messages: [...run.rows(storage), queued], queuedMessageIds: [queued.id],
+          });
+        }
+        expect(run.shown()).toEqual([expected]);
+        run.stream({ type: "text-delta", id: "text", delta: " in" }, 3);
+        await settle();
+        expect(run.shown()).toEqual([storage === "covers" ? "Answer in full" : "Answer in"]);
+        run.stream({ type: "text-delta", id: "text", delta: " full" }, 4);
+        await settle();
+        expect(run.shown()).toEqual(["Answer in full"]);
+        run.unmount();
+      });
+    }
+
+    function clientUpdate(client: MockClientLike, message: UIMessage) {
+      client.emitMessage({ type: "cf_agent_message_updated", message });
+    }
+
+    it.each(cases)("does not rewind at replay completion ($role, $storage)", async ({ role, storage, expected }) => {
+      const run = await partial(role);
+      await run.restore(storage);
+      run.start(true);
+      endReplay(run.client, run.id);
+      await settle();
+      expect(run.shown()).toEqual([expected]);
+      await run.end();
+      expect(run.shown()).toEqual([expected]);
+      run.unmount();
+    });
+
+    it.each(cases)("publishes a replay past the snapshot once ($role, $storage)", async ({ role, storage }) => {
+      const run = await partial(role);
+      await run.restore(storage);
+      run.start(true);
+      run.stream({ type: "text-delta", id: "text", delta: " in full, with details" }, 3, true);
+      endReplay(run.client, run.id);
+      await run.end();
+      expect(run.shown()).toEqual(["Answer in full, with details"]);
+      run.unmount();
+    });
+
+    it.each(cases)("compares a list in the middle of replay ($role, $storage)", async ({ role, storage, expected }) => {
+      const run = await partial(role);
+      await run.restore("absent");
+      run.start(true);
+      if (storage !== "absent") run.snapshot(storage);
+      endReplay(run.client, run.id);
+      await run.end();
+      expect(run.shown()).toEqual([expected]);
+      run.unmount();
+    });
+
+    for (const ignored of [false, true]) {
+      it.each(cases)(`keeps the best copy on an${ignored ? " ignored" : ""} error ($role, $storage)`, async ({ role, storage, expected }) => {
+        const errors = vi.fn();
+        const run = await partial(role, { onTerminalError: () => ignored ? "ignore" : "fail", onError: errors });
+        await run.restore(storage);
+        await run.end(true);
+        expect(run.shown()).toEqual([expected]);
+        if (role === "sender") expect(errors).toHaveBeenCalledTimes(ignored ? 0 : 1);
+        run.unmount();
+      });
+    }
+
+    it.each(cases)("protects the reply across two drops ($role, $storage)", async ({ role, storage, expected }) => {
+      const run = await partial(role);
+      await run.restore(storage);
+      run.start(true);
+      await run.restore(storage);
+      run.start(true);
+      endReplay(run.client, run.id);
+      await run.end();
+      expect(run.shown()).toEqual([expected]);
+      run.unmount();
+    });
+
+    it.each(["sender", "observer"])("accepts a covering list after the offer (%s)", async role => {
+      const run = await partial(role);
+      await run.drop();
+      run.offer();
+      run.snapshot("covers");
+      await run.end();
+      expect(run.shown()).toEqual(["Answer in full"]);
+      run.unmount();
+    });
+
+    for (const approval of [false, true]) {
+      it.each(["sender", "observer"])(`keeps ${approval ? "a resolved approval" : "the complete tool input"} across a drop (%s)`, async role => {
+        const run = await partial(role, {}, true);
+        const tool = { type: "tool-read", toolCallId: "call", input: { page: 7 } } satisfies { type: "tool-read"; toolCallId: string; input: { page: number } };
+        if (approval) {
+          run.stream({ type: "tool-input-available", toolName: "read", toolCallId: "call", input: tool.input }, 3);
+          run.stream({ type: "tool-approval-request", approvalId: "ask", toolCallId: "call" }, 4);
+          await settle();
+        }
+        const stored: UIMessage = {
+          id: complete.id, role: "assistant", parts: [approval
+            ? { ...tool, state: "approval-responded", approval: { id: "ask", approved: true } }
+            : { ...tool, state: "input-available" }],
+        };
+        await run.drop();
+        run.client.emitMessage({ type: "cf_agent_chat_messages", messages: [...run.questions, stored] });
+        run.offer();
+        run.start(true);
+        endReplay(run.client, run.id);
+        await run.end();
+        expect(assistants(run.chat)).toEqual([stored]);
+        run.unmount();
+      });
+    }
+
+    it("replays a named continuation without repeating stored text", async () => {
+      const { chat, client, unmount } = mountChat({ initialMessages: [assistantMessage("First. ")], resyncOnReconnect: false });
+      const send = (chunk: unknown, seq: number, replay = false) => respond(client, "next", chunk, { messageId: "a1", seq, replay });
+      function start(replay = false) {
+        send({ type: "start" }, 0, replay);
+        send({ type: "text-start", id: "t" }, 1, replay);
+        send({ type: "text-delta", id: "t", delta: "Answer" }, 2, replay);
+      }
+      start();
+      client.emit("close", new CloseEvent("close"));
+      await openAndProbe(client);
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [assistantMessage("First. Answer in full")] });
+      client.emitMessage({ type: "cf_agent_stream_resuming", id: "next" });
+      expect(assistants(chat).map(m => texts(m).join(""))).toEqual(["First. Answer in full"]);
+      start(true);
+      send({ type: "text-delta", id: "t", delta: " in full" }, 3, true);
+      endReplay(client, "next");
+      send({ type: "text-delta", id: "t", delta: "." }, 4);
+      finish(client, "next");
+      expect(assistants(chat).map(m => texts(m).join(""))).toEqual(["First. Answer in full."]);
+      unmount();
+    });
+
+    it.each(["an edit", "regenerate"])("allows a shorter reply after %s", async operation => {
+      const { client, chat, unmount } = mountChat({ initialMessages: [userMessage("Question"), complete] });
+      if (operation === "an edit") void chat.chat.sendMessage({ messageId: "u1", text: "Short answer?" });
+      else void chat.chat.regenerate();
+      await settle();
+      const request = client.lastSentOfType<{ id: string }>("cf_agent_use_chat_request");
+      if (!request) throw new Error("Missing replacement request");
+      respond(client, request.id, { type: "start", messageId: complete.id }, { continuation: false });
+      respond(client, request.id, { type: "text-start", id: "word" }, { continuation: false });
+      respond(client, request.id, { type: "text-delta", id: "word", delta: "Yes" }, { continuation: false });
+      finish(client, request.id);
+      await settle();
+      expect(assistants(chat).map(texts)).toEqual([["Yes"]]);
+      unmount();
+    });
+
+    it.each(["empty", "signed", "nonempty"])("allows storage to omit only blank unsigned reasoning (%s)", kind => {
+      const { chat, client, unmount } = mountChat();
+      const providerMetadata = kind === "signed" ? { anthropic: { signature: "signature" } } : { openai: { itemId: "item" } };
+      const send = (chunk: unknown) => respond(client, "run", chunk, { continuation: false });
+      send({ type: "start", messageId: complete.id });
+      send({ type: "reasoning-start", id: "r", providerMetadata });
+      if (kind === "nonempty") send({ type: "reasoning-delta", id: "r", delta: "Think" });
+      send({ type: "reasoning-end", id: "r", providerMetadata });
+      send({ type: "text-start", id: "t" });
+      send({ type: "text-delta", id: "t", delta: "Answer in full" });
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [complete] });
+      client.emitMessage({ type: "cf_agent_use_chat_response", id: "run", body: "", done: true });
+      expect(partTypes(assistants(chat)[0])).toEqual(kind === "empty" ? ["text"] : ["reasoning", "text"]);
+      unmount();
+    });
+  });
+
   describe("observed reply at stream end", () => {
     const stored: UIMessage = {
       ...assistantMessage("Answer"),
