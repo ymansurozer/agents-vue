@@ -2349,6 +2349,106 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
       expect(partTypes(assistants(chat)[0])).toEqual(kind === "empty" ? ["text"] : expected);
       unmount();
     });
+    it.each([
+      { role: "sender", source: "list", text: "Ans" },
+      { role: "sender", source: "list", text: "Repaired." },
+      { role: "sender", source: "update", text: "Ans" },
+      { role: "observer", source: "update", text: "Ans" },
+    ])("takes a repair after an idle probe ($role, $source, $text)", async ({ role, source, text }) => {
+      const run = await partial(role);
+      await run.drop();
+      run.client.emitMessage({ type: "cf_agent_chat_messages", messages: [...run.questions, assistantMessage("Answer")] });
+      run.client.emitMessage({ type: "cf_agent_stream_resume_none" });
+      await settle();
+      const repaired = assistantMessage(text);
+      if (source === "update") clientUpdate(run.client, repaired);
+      else run.client.emitMessage({ type: "cf_agent_chat_messages", messages: [...run.questions, repaired] });
+      await settle();
+      expect(run.shown()).toEqual([text]);
+      continueReply(run.client, "later", repaired.id, " more");
+      finish(run.client, "later");
+      expect(run.shown()).toEqual([text + " more"]);
+      run.unmount();
+    });
+
+    it.each(["idle", "different", "complete"])("releases the previous snapshot on another attempt (%s)", async mode => {
+      const run = await partial("sender");
+      await run.restore("covers");
+      if (mode === "complete") {
+        await run.end();
+      } else {
+        await run.drop();
+        run.snapshot("covers");
+        run.client.emitMessage(mode === "idle"
+          ? { type: "cf_agent_stream_resume_none" }
+          : { type: "cf_agent_stream_resuming", id: "next" });
+        await settle();
+      }
+      clientUpdate(run.client, assistantMessage("Ans"));
+      continueReply(run.client, "next", complete.id, " more");
+      finish(run.client, "next");
+      await settle();
+      expect(run.shown()).toEqual(["Ans more"]);
+      run.unmount();
+    });
+
+    it.each(["observer", "sender"])("accepts a step reset inside replay (%s)", async role => {
+      const run = await partial(role);
+      const draft = [
+        { type: "text-end", id: "text" }, { type: "finish-step" }, { type: "start-step" },
+        { type: "text-start", id: "draft" }, { type: "text-delta", id: "draft", delta: " Abandoned." },
+      ];
+      draft.forEach((chunk, index) => run.stream(chunk, 3 + index));
+      await settle();
+      expect(run.shown()).toEqual(["Answer Abandoned."]);
+      await run.restore("absent");
+      run.start(true);
+      const corrected = [
+        ...draft, { type: "reset-step" }, { type: "start-step" },
+        { type: "text-start", id: "final" }, { type: "text-delta", id: "final", delta: " Final." },
+      ];
+      corrected.forEach((chunk, index) => run.stream(chunk, 3 + index, true));
+      endReplay(run.client, run.id);
+      await settle();
+      run.stream({ type: "text-end", id: "final" }, 3 + corrected.length);
+      run.stream({ type: "finish-step" }, 4 + corrected.length);
+      run.stream({ type: "finish" }, 5 + corrected.length);
+      if (role === "observer") {
+        run.client.emitMessage({ type: "cf_agent_chat_messages", messages: [...run.questions, assistantMessage("Answer Final.")] });
+      }
+      await run.end();
+      expect(run.shown()).toEqual(["Answer Final."]);
+      run.unmount();
+    });
+
+    it("shows one file when a replay advances past a snapshot with a filename", async () => {
+      const { chat, client, unmount } = mountChat({ resyncOnReconnect: false, onError: () => {} });
+      const id = await sendAndRequest(chat, client);
+      const file = { type: "file", mediaType: "image/png", url: "data:image/png;base64,IA==", filename: "chart.png" } satisfies UIMessage["parts"][number];
+      const chunks = [
+        { type: "start", messageId: "a1" }, file, { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Answer" },
+      ];
+      const draw = (chunk: unknown, seq: number, replay = false) => respond(client, id, chunk, { continuation: false, seq, replay });
+      chunks.forEach((chunk, index) => draw(chunk, index));
+      await settle();
+      client.emit("close", new CloseEvent("close"));
+      await settle();
+      await openAndProbe(client);
+      const stored: UIMessage = { ...complete, parts: [file, ...complete.parts] };
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [...userTurn(chat), stored] });
+      client.emitMessage({ type: "cf_agent_stream_resuming", id });
+      await settle();
+      chunks.forEach((chunk, index) => draw(chunk, index, true));
+      draw({ type: "text-delta", id: "t", delta: " in full, with details" }, 4, true);
+      endReplay(client, id);
+      finish(client, id);
+      await settle();
+      expect(assistants(chat).map(partTypes)).toEqual([["file", "text"]]);
+      expect(texts(assistants(chat)[0])).toEqual(["Answer in full, with details"]);
+      unmount();
+    });
+
     it("uses the shorter edited reply when a send is aborted", async () => {
       const run = await partial("sender");
       const committed = { ...assistantMessage("Ans"), metadata: { stopped: true } };
