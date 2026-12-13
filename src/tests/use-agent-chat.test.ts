@@ -2449,6 +2449,35 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
       unmount();
     });
 
+    it.each(["shorter", "ahead", "overtaken"])("keeps server-only work through a named replay (%s)", async mode => {
+      const prefix = assistantMessage("First.");
+      const { chat, client, unmount } = mountChat({ initialMessages: [prefix], resyncOnReconnect: false });
+      const chunks = [
+        { type: "start" }, { type: "text-start", id: "word" }, { type: "text-delta", id: "word", delta: " Answer" },
+      ];
+      const draw = (chunk: unknown, seq: number, replay = false) =>
+        respond(client, "next", chunk, { messageId: prefix.id, seq, replay });
+      chunks.forEach((chunk, index) => draw(chunk, index));
+      client.emit("close", new CloseEvent("close"));
+      await openAndProbe(client);
+      const stored: UIMessage = { ...prefix, parts: [...prefix.parts, progressReport] };
+      if (mode !== "shorter") stored.parts.push({ type: "text", text: " Answer in full" });
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [stored] });
+      client.emitMessage({ type: "cf_agent_stream_resuming", id: "next" });
+      if (mode !== "shorter") expect(assistants(chat)).toEqual([stored]);
+      chunks.forEach((chunk, index) => draw(chunk, index, true));
+      if (mode !== "ahead") draw({ type: "text-delta", id: "word", delta: mode === "shorter" ? "." : " in full." }, 3, true);
+      endReplay(client, "next");
+      if (mode === "ahead") expect(assistants(chat)).toEqual([stored]);
+      finish(client, "next");
+      if (mode === "ahead") expect(assistants(chat)).toEqual([stored]);
+      else {
+        expect(assistants(chat).map(m => texts(m).join(""))).toEqual([mode === "shorter" ? "First. Answer." : "First. Answer in full."]);
+        expect(assistants(chat)[0]?.parts).toContainEqual(progressReport);
+      }
+      unmount();
+    });
+
     it("uses the shorter edited reply when a send is aborted", async () => {
       const run = await partial("sender");
       const committed = { ...assistantMessage("Ans"), metadata: { stopped: true } };
