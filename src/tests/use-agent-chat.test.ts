@@ -2000,6 +2000,149 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
   const texts = (message: UIMessage | undefined) =>
     message?.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])) ?? [];
 
+  describe("observed reply at stream end", () => {
+    const stored: UIMessage = {
+      ...assistantMessage("Answer"),
+      parts: [{ type: "text", text: "Answer", state: "done" }, { type: "custom", kind: "provider.trace" }],
+      metadata: { revision: 2 },
+    };
+
+    function draw(client: MockClientLike, id = "turn", replay = false) {
+      const flags = { continuation: false, replay };
+      respond(client, id, { type: "start", messageId: stored.id }, { ...flags, seq: 0 });
+      respond(client, id, { type: "text-start", id: "t" }, { ...flags, seq: 1 });
+      respond(client, id, { type: "text-delta", id: "t", delta: "Answer" }, { ...flags, seq: 2 });
+      if (replay) endReplay(client, id);
+    }
+
+    function storeReply(client: MockClientLike, source: string) {
+      client.emitMessage(source === "list"
+        ? { type: "cf_agent_chat_messages", messages: [stored] }
+        : { type: "cf_agent_message_updated", message: stored });
+    }
+
+    function end(client: MockClientLike, id = "turn", error = false) {
+      client.emitMessage({ type: "cf_agent_use_chat_response", id, done: true, error, body: error ? "lost" : "" });
+    }
+
+    for (const source of ["list", "update"]) {
+      it(`keeps the ${source} between the final chunk and done`, () => {
+        const { client, chat, unmount } = mountChat();
+        draw(client);
+        respond(client, "turn", { type: "finish" });
+        storeReply(client, source);
+        client.emitMessage({ type: "cf_agent_message_updated", message: userMessage("unrelated") });
+        end(client);
+        expect(chat.chat.messages).toEqual([stored]);
+        unmount();
+      });
+
+      it(`keeps progress drawn after an earlier ${source}`, () => {
+        const { client, chat, unmount } = mountChat();
+        draw(client);
+        storeReply(client, source);
+        respond(client, "turn", { type: "text-delta", id: "t", delta: " more" });
+        end(client);
+        expect(texts(chat.chat.messages.at(-1)).join("")).toBe("Answer more");
+        unmount();
+      });
+
+      it(`accepts a ${source} after done`, () => {
+        const { client, chat, unmount } = mountChat();
+        draw(client);
+        end(client);
+        storeReply(client, source);
+        expect(chat.chat.messages).toEqual([stored]);
+        unmount();
+      });
+    }
+
+    it("keeps the stored reply across a duplicate replay chunk", () => {
+      const { client, chat, unmount } = mountChat();
+      draw(client, "turn", true);
+      storeReply(client, "list");
+      respond(client, "turn", { type: "text-delta", id: "t", delta: "Answer" }, { replay: true, seq: 2 });
+      end(client);
+      expect(chat.chat.messages).toEqual([stored]);
+      unmount();
+    });
+
+    it("does not restore a saved reply removed by a later list", () => {
+      const { client, chat, unmount } = mountChat();
+      draw(client);
+      storeReply(client, "list");
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [] });
+      end(client);
+      expect(chat.chat.messages).toEqual([]);
+      unmount();
+    });
+
+    it("keeps the stored reply on an ignored error", () => {
+      const { client, chat, unmount } = mountChat({ onTerminalError: () => "ignore" });
+      draw(client);
+      storeReply(client, "list");
+      end(client, "turn", true);
+      expect(chat.chat.messages).toEqual([stored]);
+      expect(chat.chat.error).toBeUndefined();
+      unmount();
+    });
+
+    it("leaves an originating reader in charge of its own stream", async () => {
+      const { client, chat, unmount } = mountChat();
+      const id = await sendAndRequest(chat, client);
+      draw(client, id);
+      await settle();
+      storeReply(client, "list");
+      respond(client, id, { type: "text-delta", id: "t", delta: " more" }, { continuation: false });
+      end(client, id);
+      await settle();
+      expect(texts(chat.chat.messages.at(-1))).toEqual(["Answer more"]);
+      unmount();
+    });
+
+    it("streams custom and reasoning file parts without a snapshot", () => {
+      const { client, chat, unmount } = mountChat();
+      const providerMetadata = { vendor: { signature: "abc" } };
+      const parts = [
+        { type: "custom", kind: "vendor.trace", providerMetadata },
+        { type: "reasoning-file", mediaType: "image/png", url: "data:image/png;base64,IA==", providerMetadata },
+      ];
+      respond(client, "turn", { type: "start", messageId: "a1" }, { continuation: false });
+      for (const part of parts) respond(client, "turn", part);
+      expect(chat.chat.messages.at(-1)?.parts).toEqual(parts);
+      end(client);
+      expect(chat.chat.messages.at(-1)?.parts).toEqual(parts);
+      unmount();
+    });
+
+    it("carries a streamed approval response through the tool result", () => {
+      const { client, chat, unmount } = mountChat();
+      respond(client, "turn", { type: "start", messageId: "a1" }, { continuation: false });
+      respond(client, "turn", { type: "tool-input-available", toolName: "read", toolCallId: "c", input: {} });
+      respond(client, "turn", { type: "tool-approval-request", toolCallId: "c", approvalId: "p" });
+      respond(client, "turn", { type: "tool-approval-response", approvalId: "p", approved: true, reason: "ok" });
+      const approval = { id: "p", approved: true, reason: "ok" };
+      expect(chat.chat.messages.at(-1)?.parts[0]).toMatchObject({ state: "approval-responded", approval });
+      respond(client, "turn", { type: "tool-output-available", toolCallId: "c", output: "done" });
+      end(client);
+      expect(chat.chat.messages.at(-1)?.parts[0]).toMatchObject({ state: "output-available", approval });
+      unmount();
+    });
+
+    it("resets just the current step including its text", () => {
+      const { client, chat, unmount } = mountChat();
+      draw(client);
+      respond(client, "turn", { type: "text-end", id: "t" });
+      respond(client, "turn", { type: "start-step" });
+      respond(client, "turn", { type: "text-start", id: "draft" });
+      respond(client, "turn", { type: "text-delta", id: "draft", delta: "draft" });
+      respond(client, "turn", { type: "reset-step" });
+      end(client);
+      expect(partTypes(chat.chat.messages.at(-1))).toEqual(["text", "step-start"]);
+      unmount();
+    });
+  });
+
   /** The re-run's opening replay (its `start` and first step), then its first live step. */
   function rerunUpToALiveCheck(client: MockClientLike, id: string) {
     respond(client, id, { type: "start" }, { replay: true, seq: 0 });
