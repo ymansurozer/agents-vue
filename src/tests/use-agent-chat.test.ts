@@ -2076,6 +2076,36 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
       run.unmount();
     });
 
+    it.each(["sender", "observer"])("draws updated data under the same key (%s)", async role => {
+      const run = await partial(role);
+      run.stream({ type: "data-status", id: "s", data: "running" }, 3);
+      await settle();
+      expect(assistants(run.chat)[0]?.parts.at(-1)).toMatchObject({ data: "running" });
+      clientUpdate(run.client, {
+        ...assistantMessage("Answer"), parts: [{ type: "text", text: "Answer" }, { type: "data-status", id: "s", data: "running" }],
+      });
+      run.stream({ type: "data-status", id: "s", data: "done" }, 4);
+      await settle();
+      expect(assistants(run.chat)[0]?.parts.at(-1)).toMatchObject({ data: "done" });
+      run.unmount();
+    });
+
+    it.each(cases)("compares a history row after a completed replay ($role, $storage)", async ({ role, storage, expected }) => {
+      const read = holdHistoryRead();
+      const run = await partial(role, { resyncOnReconnect: true });
+      try {
+        await run.drop();
+        run.offer();
+        await run.end();
+        read(run.rows(storage));
+        await settle();
+        expect(run.shown()).toEqual([expected]);
+      } finally {
+        vi.unstubAllGlobals();
+        run.unmount();
+      }
+    });
+
     it.each(cases)("compares a reconnect history row ($role, $storage)", async ({ role, storage, expected }) => {
       const read = holdHistoryRead();
       const run = await partial(role, { resyncOnReconnect: true });
@@ -2189,7 +2219,9 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
     for (const approval of [false, true]) {
       it.each(["sender", "observer"])(`keeps ${approval ? "a resolved approval" : "the complete tool input"} across a drop (%s)`, async role => {
         const run = await partial(role, {}, true);
-        const tool = { type: "tool-read", toolCallId: "call", input: { page: 7 } } satisfies { type: "tool-read"; toolCallId: string; input: { page: number } };
+        const tool: { type: "tool-read"; toolCallId: string; input: { page: number } } = {
+          type: "tool-read", toolCallId: "call", input: { page: 7 },
+        };
         if (approval) {
           run.stream({ type: "tool-input-available", toolName: "read", toolCallId: "call", input: tool.input }, 3);
           run.stream({ type: "tool-approval-request", approvalId: "ask", toolCallId: "call" }, 4);
@@ -2211,7 +2243,7 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
       });
     }
 
-    it("replays a named continuation without repeating stored text", async () => {
+    it.each(["one drop", "two drops"])("replays a named continuation without repeating stored text (%s)", async mode => {
       const { chat, client, unmount } = mountChat({ initialMessages: [assistantMessage("First. ")], resyncOnReconnect: false });
       const send = (chunk: unknown, seq: number, replay = false) => respond(client, "next", chunk, { messageId: "a1", seq, replay });
       function start(replay = false) {
@@ -2220,17 +2252,58 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
         send({ type: "text-delta", id: "t", delta: "Answer" }, 2, replay);
       }
       start();
-      client.emit("close", new CloseEvent("close"));
-      await openAndProbe(client);
-      client.emitMessage({ type: "cf_agent_chat_messages", messages: [assistantMessage("First. Answer in full")] });
-      client.emitMessage({ type: "cf_agent_stream_resuming", id: "next" });
-      expect(assistants(chat).map(m => texts(m).join(""))).toEqual(["First. Answer in full"]);
-      start(true);
-      send({ type: "text-delta", id: "t", delta: " in full" }, 3, true);
+      async function reconnect() {
+        client.emit("close", new CloseEvent("close"));
+        await openAndProbe(client);
+        client.emitMessage({ type: "cf_agent_chat_messages", messages: [assistantMessage("First. Answer in full")] });
+        client.emitMessage({ type: "cf_agent_stream_resuming", id: "next" });
+        expect(assistants(chat).map(m => texts(m).join(""))).toEqual(["First. Answer in full"]);
+        start(true);
+        send({ type: "text-delta", id: "t", delta: " in full" }, 3, true);
+        await settle();
+      }
+      await reconnect();
+      if (mode === "two drops") await reconnect();
       endReplay(client, "next");
       send({ type: "text-delta", id: "t", delta: "." }, 4);
       finish(client, "next");
       expect(assistants(chat).map(m => texts(m).join(""))).toEqual(["First. Answer in full."]);
+      unmount();
+    });
+
+    it("accepts a shorter stopped reply after an abort", async () => {
+      const { chat, client, unmount } = mountChat({ initialMessages: [assistantMessage("Committed.")] });
+      continueReply(client, "working", "a1", " Draft.");
+      expect(assistants(chat).map(texts)).toEqual([["Committed.", " Draft."]]);
+      client.emitMessage({ type: "cf_agent_use_chat_response", id: "working", body: "", done: true, outcome: "aborted" });
+      const stopped = { ...assistantMessage("Committed."), metadata: { stopped: true } };
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [stopped] });
+      await settle();
+      expect(assistants(chat)).toEqual([stopped]);
+      unmount();
+    });
+
+    it("continues from a shorter repair after settlement", async () => {
+      const { chat, client, unmount } = mountChat({ initialMessages: [committedReply()] });
+      continueReply(client, "first", "a-reply", " Abandoned.");
+      finish(client, "first");
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [committedReply()] });
+      continueReply(client, "retry", "a-reply", " Complete.");
+      finish(client, "retry");
+      expect(assistants(chat).map(texts)).toEqual([["Starting.", " Complete."]]);
+      expect(partTypes(assistants(chat)[0])).toContain("tool-research");
+      unmount();
+    });
+
+    it("accepts a shorter regeneration after removal", () => {
+      const question = userMessage("Question");
+      const { chat, client, unmount } = mountChat({ initialMessages: [question, complete] });
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [question] });
+      respond(client, "retry", { type: "start", messageId: "a1" }, { continuation: false });
+      respond(client, "retry", { type: "text-start", id: "word" }, { continuation: false });
+      respond(client, "retry", { type: "text-delta", id: "word", delta: "OK" }, { continuation: false });
+      finish(client, "retry");
+      expect(assistants(chat).map(texts)).toEqual([["OK"]]);
       unmount();
     });
 
@@ -2250,7 +2323,7 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
       unmount();
     });
 
-    it.each(["empty", "signed", "nonempty"])("allows storage to omit only blank unsigned reasoning (%s)", kind => {
+    it.each(["empty", "signed", "nonempty", "provider reference"])("allows storage to omit only blank unsigned reasoning (%s)", kind => {
       const { chat, client, unmount } = mountChat();
       const providerMetadata = kind === "signed" ? { anthropic: { signature: "signature" } } : { openai: { itemId: "item" } };
       const send = (chunk: unknown) => respond(client, "run", chunk, { continuation: false });
@@ -2258,11 +2331,19 @@ describe("useAgentChat — a turn re-run while the socket was away", () => {
       send({ type: "reasoning-start", id: "r", providerMetadata });
       if (kind === "nonempty") send({ type: "reasoning-delta", id: "r", delta: "Think" });
       send({ type: "reasoning-end", id: "r", providerMetadata });
+      if (kind === "provider reference") {
+        send({ type: "tool-input-available", toolName: "read", toolCallId: "call", input: {}, providerExecuted: true });
+        send({ type: "tool-output-available", toolCallId: "call", output: "OK", providerExecuted: true });
+      }
       send({ type: "text-start", id: "t" });
       send({ type: "text-delta", id: "t", delta: "Answer in full" });
-      client.emitMessage({ type: "cf_agent_chat_messages", messages: [complete] });
+      const stored = kind === "provider reference"
+        ? { ...complete, parts: assistants(chat)[0]!.parts.filter(part => part.type !== "reasoning") }
+        : complete;
+      client.emitMessage({ type: "cf_agent_chat_messages", messages: [stored] });
       client.emitMessage({ type: "cf_agent_use_chat_response", id: "run", body: "", done: true });
-      expect(partTypes(assistants(chat)[0])).toEqual(kind === "empty" ? ["text"] : ["reasoning", "text"]);
+      const expected = kind === "provider reference" ? ["reasoning", "tool-read", "text"] : ["reasoning", "text"];
+      expect(partTypes(assistants(chat)[0])).toEqual(kind === "empty" ? ["text"] : expected);
       unmount();
     });
   });
