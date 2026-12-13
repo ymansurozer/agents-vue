@@ -1261,7 +1261,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
       if (data.replayComplete || chunkData?.type === "reset-step" || !existing || textOf(accumulator.parts).startsWith(textOf(existing.parts))) {
         // Keep work supplied only by storage out of the replay cursor. Its
         // position relative to the replayed text is known only to storage.
-        if (resumed && existing && data.continuation && !accumulator.awaitsSeed) {
+        const awaitsSeed = "awaitsSeed" in accumulator && accumulator.awaitsSeed;
+        if (resumed && existing && data.continuation && !awaitsSeed) {
           const reply = withStoredWork({ ...existing, ...resumed.reader }, existing);
           chat.messages = chat.messages.map(message => message.id === reply.id ? reply : message);
         } else {
