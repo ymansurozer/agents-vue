@@ -125,9 +125,9 @@ export interface UseAgentChatOptions<
    * transcript a replacement socket brings: its `get-messages` read, or a transcript the server
    * pushes before the socket learns what became of the stream it lost — the latest of them, once it
    * does. A reply whose stream the server no longer runs is taken out of the screen's side first,
-   * since storage's copy of it is the whole of it; one whose stream carries on is passed with the
-   * screen's text and storage's tool calls, data parts and metadata, since its replay skips what the
-   * screen already shows.
+   * since storage's copy of it is the whole of it. For the same stream a snapshot that includes
+   * everything already drawn can be ahead of the replay. Otherwise the partial keeps its text
+   * and takes tool calls, data parts and metadata from storage.
    *
    * The read is a round trip of its own: it can be issued before a turn is persisted and land
    * after the socket has already delivered the finished answer, so replacing the transcript with
@@ -426,13 +426,25 @@ function coversPart(next: ReplyPart, part: ReplyPart): boolean {
   return sameValue(part, next);
 }
 
+// Persistence drops blank reasoning after removing ephemeral OpenAI fields.
+// A provider-executed tool needs its reasoning reference on the next request.
+function omittedReasoning(part: ReplyPart, keepItemId: boolean): boolean {
+  if (part.type !== "reasoning" || part.text.trim()) return false;
+  return Object.entries(part.providerMetadata ?? {}).every(([name, value]) =>
+    name === "openai" && Object.keys(value).every(key =>
+      key === "reasoningEncryptedContent" || (!keepItemId && key === "itemId"),
+    ),
+  );
+}
+
 // A queue broadcast can arrive last while still holding the reply from before a continuation.
 // Consume stored parts in order. Only text can span parts or share one when storage re-splits it.
 function coversStream(copy: UIMessage, drawn: UIMessage): boolean {
   let index = 0;
   let offset = 0;
+  const keepItemId = drawn.parts.some(part => "providerExecuted" in part && part.providerExecuted === true);
   for (const part of drawn.parts) {
-    if (part.type === "step-start") continue;
+    if (part.type === "step-start" || omittedReasoning(part, keepItemId)) continue;
     let remaining = part.type === "text" ? part.text : "";
     let matched = false;
     while (index < copy.parts.length) {
@@ -576,6 +588,9 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   // ACK each at most once per socket; reset on close/dispose. Matches upstream 0.8.5.
   const fallbackAckedResumeRequestIds = new Set<string>();
   let observed: { streamId: string; accumulator: StreamAccumulator; stored?: ChatMessage | null } | null = null;
+  // Storage can be ahead of a resumed reader, even when the only frame
+  // left to replay is the end. Keep its display separate from the chunk cursor.
+  let resumedReply: { id: string; reader: UIMessage; stored?: ChatMessage } | undefined;
   /** The stream whose chunks this client received last, until its terminal frame. */
   let drawingStreamId: string | null = null;
   let interruptedReply: { messageId: string; questionId?: string } | undefined;
@@ -827,6 +842,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   }
 
   function rememberStoredReplies(stored: ChatMessage[], changed?: ReadonlySet<string>) {
+    if (resumedReply) {
+      const id = resumedReply.reader.id;
+      resumedReply.stored = stored.find(message => message.id === id);
+    }
     recoverySnapshots.clear();
     for (const lost of lostRequests.values()) {
       if (!lost.messageId || changed?.has(lost.messageId)) continue;
@@ -1056,6 +1075,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     isRecovering.value = false;
     isServerStreaming.value = false;
     observed = null;
+    resumedReply = undefined;
     interruptedReply = undefined;
     chat.clearError();
     chat.messages = [];
@@ -1163,6 +1183,11 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     const alreadyApplied = transport.appliedChunks.isAppliedReplay(id, data) && chunkData?.type !== "start";
 
     const ended = data.done || data.error;
+    if (chunkData?.type === "reset-step" || (chunkData?.type === "start" && (!data.replay || id !== resumedReply?.id))) {
+      resumedReply = undefined;
+    }
+    const resumed = resumedReply?.id === id ? resumedReply : undefined;
+    if (ended && resumed) resumedReply = undefined;
     if (ended) {
       transport.handleServerTurnCompleted(id);
       if (observedToolContinuationRequestId === id) resetToolContinuation();
@@ -1185,7 +1210,10 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
         finishLost(recovery.lost);
         chat.messages = chat.messages.map(message => message.id === named ? recovery.reply : message);
       }
+      // A named continuation replays from the last applied sequence. Seeding
+      // from the displayed snapshot here would append its suffix twice.
       const seed = named ? chat.messages.find((message) => message.id === named) : undefined;
+      const prefix = resumed && named === resumed.reader.id ? resumed.reader : seed;
       observed = {
         streamId: id,
         accumulator: new StreamAccumulator({
@@ -1193,8 +1221,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           // An unnamed continuation adopts the last assistant at merge time. A named one
           // can be absent, in which case it must never adopt an unrelated reply.
           continuation: data.continuation && !named,
-          existingParts: seed?.parts,
-          existingMetadata: isRecord(seed?.metadata) ? seed.metadata : undefined,
+          existingParts: resumed ? prefix?.parts.map(part => ({ ...part })) : prefix?.parts,
+          existingMetadata: isRecord(prefix?.metadata) ? prefix.metadata : undefined,
         }),
       };
     }
@@ -1220,13 +1248,25 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     // A server can commit the full reply before sending the empty terminal frame.
     // The streamed projection may lack fields that exist only in that stored reply.
     const { stored } = observed;
+    if (resumed && publish) resumed.reader = accumulator.toMessage();
     if (ended && stored !== undefined) {
       if (stored) chat.messages = chat.messages.map(message => message.id === stored.id ? stored : message);
+    } else if (publish && (ended || data.replay || data.replayComplete) && resumed?.stored &&
+      resumed.stored.id === accumulator.messageId && coversStream(resumed.stored, resumed.reader)) {
+      const copy = resumed.stored;
+      chat.messages = chat.messages.map(message => message.id === copy.id ? copy : message);
     } else if (publish) {
       const existing = chat.messages.find((message) => message.id === accumulator.messageId);
       // A snapshot can have advanced past the accumulator while a replay was in flight.
       if (data.replayComplete || chunkData?.type === "reset-step" || !existing || textOf(accumulator.parts).startsWith(textOf(existing.parts))) {
-        chat.messages = accumulator.mergeInto(chat.messages) as ChatMessage[];
+        // Keep work supplied only by storage out of the replay cursor. Its
+        // position relative to the replayed text is known only to storage.
+        if (resumed && existing && data.continuation && !accumulator.awaitsSeed) {
+          const reply = withStoredWork({ ...existing, ...resumed.reader }, existing);
+          chat.messages = chat.messages.map(message => message.id === reply.id ? reply : message);
+        } else {
+          chat.messages = accumulator.mergeInto(chat.messages) as ChatMessage[];
+        }
       }
     }
     // Origin IDs arrive on the end. Until then a reply after a newer
@@ -1320,7 +1360,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
 
     const shown = chat.messages.find((message) => message.id === state.accumulator.messageId);
-    if (!shown) {
+    if (!shown || (resumedReply?.id === state.streamId && resumedReply.stored &&
+      coversStream(resumedReply.stored, state.accumulator.toMessage()))) {
       return;
     }
 
@@ -1358,12 +1399,18 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     const { lost, offered, snapshot } = pending;
     const lostStreamGone = lost !== null && offered !== undefined && offered !== lost.streamId;
 
+    if (offerKnown && (!lost || offered !== lost.streamId)) resumedReply = undefined;
     if (lostStreamGone) {
       // Whatever the server runs from here is replayed in full, so nothing of the lost one counts.
       transport.appliedChunks.forget(lost.streamId);
     }
 
     if (snapshot) {
+      if (lost && offered === lost.streamId && lost.messageId) {
+        const reader = resumedReply?.id === offered ? resumedReply.reader :
+          chat.messages.find(message => message.id === lost.messageId);
+        if (reader) resumedReply = { id: offered, reader };
+      }
       rememberStoredReplies(snapshot, pending.readActivity);
       chat.messages = reconciledTranscript(chat.messages, snapshot, lost, lostStreamGone);
       heldMessageIds = idsOf(snapshot);
@@ -1379,12 +1426,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
   }
 
   /**
-   * The screen after a reconnect, from what it showed and what storage holds. A stream that carries
-   * on can be ahead of storage, and its replay skips the chunks the screen already has, so the
-   * screen's copy of its message keeps its text, taking from storage's copy the tool calls, data
-   * parts and metadata it lacks; one that is gone (or not yet known to carry on) drew past storage
-   * only a step the server writes again, if at all, so storage's copy is the whole message — and
-   * where storage holds none of it, there is no message.
+   * The same request can resume with just its end left to replay. Take the snapshot
+   * when it covers the partial. A different request can start at a shorter checkpoint.
    */
   function reconciledTranscript(
     onScreen: ChatMessage[],
@@ -1406,6 +1449,8 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     }
 
     const shown = onScreen.find((message) => message.id === lost.messageId);
+    const copy = resumedReply?.id === lost.streamId ? resumedReply.stored : undefined;
+    if (shown && copy && coversStream(copy, shown)) return merge(onScreen, stored);
     return merge(
       onScreen,
       shown ? stored.map((message) => (message.id === lost.messageId ? withStoredWork(shown, message) : message)) : stored,
@@ -1488,6 +1533,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           if (data.message) {
             historyActivity?.add(data.message.id);
             if (reconnect?.snapshot) reconnect.snapshot = replaceUpdatedMessage(reconnect.snapshot, data.message);
+            if (resumedReply?.reader.id === data.message.id) resumedReply.stored = data.message;
             recoverySnapshots.delete(data.message.id);
             if (observed?.accumulator.messageId === data.message.id) {
               observed.stored = coversStream(data.message, observed.accumulator.toMessage()) ? data.message : undefined;
@@ -1517,6 +1563,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
           // twice, so the launch is abandoned here — one or the other, never both.
           const isEarlyToolContinuation = isResumingToolContinuation && !transport.isAwaitingResume();
 
+          if (data.id && data.id !== resumedReply?.id) resumedReply = undefined;
           const resumed = data.id && transport.handleStreamResuming({ id: data.id });
           if (resumed && data.id) {
             const lost = lostRequests.get(data.id);
@@ -1748,6 +1795,7 @@ export function useAgentChat<AgentT = unknown, ChatMessage extends UIMessage = U
     forgetReconnect();
     reconnect = { lost, offered: undefined, snapshot: undefined, frames: [], released: false };
     drawingStreamId = null;
+    if (resumedReply) resumedReply.stored = undefined;
     unpublishedReplaySeqs.clear();
     isRecovering.value = false;
     connectionState.value = "reconnecting";

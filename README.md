@@ -180,7 +180,7 @@ useAgentChat({
 
 ### `resyncOnReconnect` — a server that pushes its own snapshot
 
-While the same request resumes, the hook keeps text the tab has already rendered, even if a server snapshot is shorter. If a different request starts a named continuation of the interrupted reply before its end arrives or after an ignored error, the hook uses the latest server copy of that reply as the prefix when available. Once the original stream draws another live chunk, the hook appends to the visible reply until a newer snapshot arrives. Replayed chunks leave the snapshot valid. A normal end discards that backup, so a later continuation appends to the completed reply.
+When the server resumes the same request, its snapshot may already hold the complete reply. If it includes all the content drawn so far, the hook keeps it on screen through a shorter replay or a replay of just the end. A replay that goes further still advances the reply. If a different request starts a named continuation of the interrupted reply before its end arrives or after an ignored error, the hook uses the latest server copy of that reply as the prefix when available. Once the original stream draws another live chunk, the hook appends to the visible reply until a newer snapshot arrives. Replayed chunks leave the snapshot valid. A normal end discards that backup, so a later continuation appends to the completed reply.
 
 If the server pushes its transcript on every open, set `resyncOnReconnect: false` to skip the second read. A replacement socket holds incoming snapshots for up to three seconds while it learns what became of the interrupted stream, then merges the latest through `mergeMessages`. Pass `initialMessages` to skip the first open's history read too.
 
