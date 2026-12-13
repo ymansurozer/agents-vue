@@ -1,6 +1,18 @@
 # Changelog
 
 
+## v0.7.2
+
+[compare changes](https://github.com/ymansurozer/agents-vue/compare/v0.7.1...v0.7.2)
+
+### 🩹 Fixes
+
+- **chat:** Keep the latest stored reply when an observed stream ends ([#8](https://github.com/ymansurozer/agents-vue/pull/8))
+
+### ❤️ Contributors
+
+- Yusuf Mansur Özer <ymansurozer@gmail.com>
+
 ## v0.7.1
 
 [compare changes](https://github.com/ymansurozer/agents-vue/compare/v0.7.0...v0.7.1)
