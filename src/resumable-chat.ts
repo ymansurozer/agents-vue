@@ -13,7 +13,11 @@ export class ResumableChat<Message extends UIMessage> extends Chat<Message> {
   private replayedError?: Error;
   private readonly reportError: ChatInit<Message>["onError"];
 
-  constructor(init: ChatInit<Message>, private readonly lostReader: () => LostRequest | undefined) {
+  constructor(
+    init: ChatInit<Message>,
+    private readonly lostReader: () => LostRequest | undefined,
+    selectReply: (shown: Message | undefined, incoming: Message) => Message,
+  ) {
     super({
       ...init,
       onError: (error) => {
@@ -26,6 +30,10 @@ export class ResumableChat<Message extends UIMessage> extends Chat<Message> {
       },
     });
     this.reportError = init.onError;
+    // The SDK writes the originating reader directly, including buffered
+    // chunks that can arrive after a more complete socket snapshot.
+    const replace = this.state.replaceMessage.bind(this.state);
+    this.state.replaceMessage = (index, incoming) => replace(index, selectReply(this.state.messages[index], incoming));
   }
 
   protected override setStatus(next: { status: ChatStatus; error?: Error }) {
